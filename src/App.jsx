@@ -97,15 +97,30 @@ function MapView({ auth }) {
   const claimableCount = filtered.filter(j => j.is_claimable).length;
   const myJobsCount    = filtered.filter(j => !j.is_claimable).length;
 
-  function showToast(msg, type = "success") {
+  function showToast(msg, type = "success", ms = 3500) {
     setToast({ msg, type });
-    setTimeout(() => setToast(null), 3500);
+    setTimeout(() => setToast(null), ms);
   }
 
   async function handleAdvance(job, newStatus) {
     try {
-      await advanceStatus(job, newStatus);
-      showToast(`✓ ${job.customer_name} → ${newStatus}`);
+      const result = await advanceStatus(job, newStatus);
+
+      // The status change and the payment are separate things, and the status
+      // one has already saved. A plain tick here used to be shown even when
+      // the card was never charged, which is how jobs went uncollected
+      // without anyone knowing. Say what actually happened — but keep it
+      // reassuring, because the nightly sweep does pick these up and there is
+      // nothing for the Wash Pro to do about it in the driveway.
+      if (result?.capture && !result.capture.ok) {
+        showToast(
+          `✓ ${job.customer_name} → ${newStatus} · payment didn't go through ` +
+          `yet — it'll be collected automatically.`,
+          "warn", 6000
+        );
+      } else {
+        showToast(`✓ ${job.customer_name} → ${newStatus}`);
+      }
     } catch (err) {
       showToast(`Failed: ${err.message}`, "error");
     }
