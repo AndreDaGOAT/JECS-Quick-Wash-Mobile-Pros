@@ -96,19 +96,23 @@ export function useJobs(session, profile) {
         : j
     ));
 
-    if (!isSample) {
-      try {
-        await advanceJobStatus(job, newStatus, accessToken);
-        setLastUpdated(new Date());
-      } catch (err) {
-        // Revert on failure
-        setJobs(prev => prev.map(j =>
-          j.appointment_id === job.appointment_id
-            ? { ...j, appointment_status: job.appointment_status }
-            : j
-        ));
-        throw err;
-      }
+    if (isSample) return { capture: null };
+
+    try {
+      // Carries { capture } back to the caller. The status change and the
+      // payment capture can succeed independently, so the caller needs to
+      // know which happened rather than assuming a tick means both.
+      const result = await advanceJobStatus(job, newStatus, accessToken);
+      setLastUpdated(new Date());
+      return result;
+    } catch (err) {
+      // Revert on failure
+      setJobs(prev => prev.map(j =>
+        j.appointment_id === job.appointment_id
+          ? { ...j, appointment_status: job.appointment_status }
+          : j
+      ));
+      throw err;
     }
   }, [isSample, accessToken]);
 
