@@ -49,11 +49,12 @@ export async function sbRpc(fn, params, accessToken) {
 }
 
 // ── Trigger Stripe capture via T³ Worker (requires the Wash Pro's login) ─────
-// Non-blocking: logs failure but does not throw.
+// Reports the outcome instead of swallowing it. Never throws: a failed capture
+// must not undo a status change that has already been saved.
 async function triggerCapture(appointment_id, accessToken) {
   if (!appointment_id || !accessToken) {
     console.warn("[T³] capture skipped — missing appointment or login");
-    return;
+    return { ok: false, reason: "missing appointment or login" };
   }
   try {
     const res = await fetch(`${T3_WORKER_URL}/capture`, {
@@ -64,10 +65,18 @@ async function triggerCapture(appointment_id, accessToken) {
       },
       body: JSON.stringify({ appointment_id }),
     });
-    if (res.ok) console.log("[T³] capture ok");
-    else        console.error("[T³] capture failed:", res.status);
+    if (res.ok) {
+      console.log("[T³] capture ok");
+      return { ok: true };
+    }
+    let detail = "";
+    try { detail = (await res.json())?.error || ""; } catch (_) {}
+    console.error("[T³] capture failed:", res.status, detail);
+    return { ok: false, status: res.status,
+             reason: detail || `capture failed (${res.status})` };
   } catch (err) {
     console.error("[T³] capture network error:", err.message);
+    return { ok: false, reason: err.message || "network error" };
   }
 }
 
@@ -180,9 +189,19 @@ export async function advanceJobStatus(job, newStatus, accessToken) {
 
   // Capture after the status is saved; the Worker checks the status itself.
   // Fires on Completed too, as a safe retry if the first attempt failed.
+  //
+  // Awaited deliberately. This used to be fire-and-forget: the status saved,
+  // the request went out unawaited, and if the handset locked or lost signal
+  // on the walk back to the van the capture went with it — silently, because
+  // the failure only ever reached a console nobody reads. Eight completed jobs
+  // went uncollected that way before anyone noticed. The outcome is returned
+  // now so the Wash Pro can be told, and the Worker's nightly sweep collects
+  // whatever still slips through.
+  let capture = null;
   if ((newStatus === "Quality Check" || newStatus === "Completed") && job.appointment_id) {
-    triggerCapture(job.appointment_id, accessToken);
+    capture = await triggerCapture(job.appointment_id, accessToken);
   }
+  return { capture };
 }
 
 // ── Fetch claimable appointments for this Wash Pro's territory ────────────────
