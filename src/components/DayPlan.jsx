@@ -3,6 +3,7 @@ import { useDayPlan } from "../hooks/useDayPlan";
 import {
   hhmm, duration, friendlyDate, shiftDate, todayStr, summarise,
 } from "../lib/dayPlan";
+import { remainingStops, buildRouteUrl } from "../lib/navigation";
 
 export default function DayPlan({ session, onClaim, canClaim }) {
   const { date, setDate, plan, fillers, loading, error, reload } = useDayPlan(session);
@@ -32,6 +33,11 @@ export default function DayPlan({ session, onClaim, canClaim }) {
 
   const startRow  = plan.find(r => r.kind === "start");
   const noStartPt = startRow && startRow.latitude == null;
+
+  // The stops still ahead, as one link for the phone's navigation app. Built
+  // from the plan's own order, so the route follows the day rather than
+  // whatever order the Wash Pro happens to tap things in.
+  const route = useMemo(() => buildRouteUrl(remainingStops(plan)), [plan]);
 
   return (
     <div className="day-plan">
@@ -63,6 +69,24 @@ export default function DayPlan({ session, onClaim, canClaim }) {
           <span>Open time</span><strong>{duration(summary.open) || "0m"}</strong>
         </div>
       </div>
+
+      {/* ── Hand the rest of the day to the phone ───────────────────── */}
+      {route && (
+        <div className="day-route">
+          <a className="day-route-btn" href={route.url}
+            target="_blank" rel="noreferrer">
+            🧭 Route {route.covered} stop{route.covered === 1 ? "" : "s"} in Maps
+          </a>
+          {route.truncated && (
+            // Google drops waypoints past its limit without saying so. Saying
+            // so here is the whole reason this count is surfaced.
+            <span className="day-route-note">
+              Maps takes {route.covered} stops at a time. Tap again after stop{" "}
+              {route.covered} for the other {route.total - route.covered}.
+            </span>
+          )}
+        </div>
+      )}
 
       {noStartPt && (
         <p className="day-warning">
