@@ -2,6 +2,7 @@ import { useState } from "react";
 import { Marker, Popup } from "react-leaflet";
 import L from "leaflet";
 import { STATUS_COLORS, STATUS_PIPELINE, nextStatus } from "../lib/supabase";
+import { buildSingleNavUrl } from "../lib/navigation";
 
 function markerIcon(status, isClaimable) {
   const color = isClaimable
@@ -48,7 +49,11 @@ export default function JobMarker({ job, onAdvance, onClaim, isSample }) {
   const color     = job.is_claimable
     ? "#F59E0B"
     : STATUS_COLORS[job.appointment_status] || "#999";
-  const mapsUrl   = `https://www.google.com/maps/dir/?api=1&destination=${encodeURIComponent(job.formatted_address)}`;
+  // One stop, straight into navigation. Falls back to coordinates when the
+  // job has no address, and comes back null when it has neither — in which
+  // case the button is not shown at all, rather than opening Maps on a search
+  // for the word "undefined".
+  const mapsUrl   = buildSingleNavUrl(job);
   const pipelineIdx = STATUS_PIPELINE.indexOf(job.appointment_status);
 
   async function handleClaim() {
@@ -195,10 +200,12 @@ export default function JobMarker({ job, onAdvance, onClaim, isSample }) {
             ) : (
               /* ── ADVANCE STATUS ── */
               <>
-                <a className="pop-btn nav-btn" href={mapsUrl}
-                  target="_blank" rel="noreferrer">
-                  📍 Navigate
-                </a>
+                {mapsUrl && (
+                  <a className="pop-btn nav-btn" href={mapsUrl}
+                    target="_blank" rel="noreferrer">
+                    📍 Navigate
+                  </a>
+                )}
                 {next && (
                   <button
                     className="pop-btn advance-btn"
