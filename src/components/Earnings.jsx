@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+import { useMemo, useState } from "react";
 import { useEarnings } from "../hooks/useEarnings";
 import {
   GRAINS, money, moneyParts, periodLabel, jobsLabel,
@@ -6,8 +6,16 @@ import {
 } from "../lib/earnings";
 
 export default function Earnings({ session }) {
-  const { grain, setGrain, totals, periods, balance, loading, error, reload } =
-    useEarnings(session);
+  const { grain, setGrain, totals, periods, balance, loading, error, reload,
+          cashOut, cashingOut } = useEarnings(session);
+
+  // The outcome of the last cash-out, shown until another is attempted.
+  const [cashResult, setCashResult] = useState(null);
+
+  async function handleCashOut() {
+    setCashResult(null);
+    setCashResult(await cashOut());
+  }
 
   const heading = (GRAINS.find(g => g.id === grain) || GRAINS[0]).heading;
   const current = totalFor(totals, grain);
@@ -85,8 +93,46 @@ export default function Earnings({ session }) {
               <div className="earn-balance-value muted">{money(balance.paid_cents)}</div>
             </div>
           </div>
-          {balance.blocked_reason && (
+          {/* ── Cash out ──────────────────────────────────────────────
+              Under manual fulfilment this asks JECS to send the money; it
+              does not move it. The copy says so rather than implying the
+              cash lands on tap. */}
+          <button type="button" className="earn-cashout"
+            onClick={handleCashOut}
+            disabled={!balance.can_request || cashingOut}>
+            {cashingOut
+              ? "Requesting…"
+              : balance.can_request
+                ? `Cash out ${money(balance.available_cents)}`
+                : "Cash out"}
+          </button>
+
+          {/* Why the button is off, when it is. */}
+          {!balance.can_request && balance.blocked_reason && !cashResult && (
             <div className="earn-balance-note">{balance.blocked_reason}</div>
+          )}
+
+          {/* What happened last time it was pressed. */}
+          {cashResult && (
+            <div className={`earn-cashout-result ${cashResult.success ? "ok" : "bad"}`}>
+              {cashResult.success
+                ? (cashResult.mode === "connect"
+                    ? `${money(cashResult.amount_cents)} is on its way to your bank.`
+                    : `${money(cashResult.amount_cents)} requested. JECS sends ` +
+                      `cash-outs by hand right now, usually within one business day.`)
+                : cashResult.error}
+            </div>
+          )}
+
+          {/* The default, so nobody thinks they have to ask to be paid. */}
+          {balance.can_request && !cashResult && (
+            <div className="earn-balance-note">
+              You're paid automatically every week
+              {balance.payouts_left_today > 0 && (
+                <> · {balance.payouts_left_today} cash-out
+                  {balance.payouts_left_today === 1 ? "" : "s"} left today</>
+              )}
+            </div>
           )}
         </div>
       )}
