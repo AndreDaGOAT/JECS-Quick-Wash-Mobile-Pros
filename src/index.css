@@ -1025,6 +1025,36 @@ h1 {
   font-size: 0.73rem; color: var(--muted); line-height: 1.45;
 }
 
+/* ── Cash out ─────────────────────────────────────────────────────────────── */
+
+.earn-cashout {
+  display: block; width: 100%; margin-top: 0.7rem;
+  background: linear-gradient(135deg, var(--brand-dark), var(--brand));
+  color: #fff; border: none; border-radius: 10px;
+  padding: 0.7rem; min-height: 46px;
+  font-family: inherit; font-size: 0.9rem; font-weight: 800;
+  cursor: pointer; transition: filter 0.12s ease;
+}
+.earn-cashout:hover:not(:disabled)  { filter: brightness(1.08); }
+.earn-cashout:active:not(:disabled) { filter: brightness(0.94); }
+.earn-cashout:focus-visible { outline: 2px solid var(--gold); outline-offset: 2px; }
+
+/* Flat grey rather than a dimmed version of the live button: a disabled
+   control that still looks pressable gets pressed anyway. */
+.earn-cashout:disabled {
+  background: var(--surface-soft); color: var(--muted);
+  border: 1px solid var(--line); cursor: not-allowed;
+}
+
+.earn-cashout-result {
+  margin-top: 0.55rem; padding: 0.5rem 0.6rem;
+  border-radius: 8px; font-size: 0.76rem; line-height: 1.45;
+}
+/* Green for money on its way, amber for a refusal — not red. Being told you
+   have already cashed out twice today is information, not a failure. */
+.earn-cashout-result.ok  { background: #ECFDF5; border: 1px solid #A7F3D0; color: #065F46; }
+.earn-cashout-result.bad { background: #FFF8E6; border: 1px solid var(--gold); color: #7A5B10; }
+
 /* The run of periods */
 .earn-card {
   background: var(--surface); border: 1px solid var(--line);
