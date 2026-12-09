@@ -29,6 +29,27 @@ export async function fetchBalance(accessToken) {
   return Array.isArray(rows) ? rows[0] || null : rows || null;
 }
 
+// Ask for everything currently payable.
+//
+// The server decides, not this function: the minimum, the daily limit and
+// whether cash-out is open at all are all enforced in t3_request_payout. A
+// refusal comes back as { success: false, error } rather than an exception,
+// because "you have already cashed out twice today" is an answer, not a fault.
+export async function requestPayout(accessToken) {
+  try {
+    const out = await sbRpc("t3_request_payout", {}, accessToken);
+    const res = Array.isArray(out) ? out[0] : out;
+    if (!res || typeof res !== "object") {
+      return { success: false, error: "Cash-out did not go through. Try again." };
+    }
+    return res;
+  } catch (err) {
+    console.error("[JECS] Cash-out failed:", err.message);
+    return { success: false,
+             error: "We could not reach the server. Check your signal and try again." };
+  }
+}
+
 // ── Formatting ────────────────────────────────────────────────────────────────
 
 // Whole dollars read better on a phone; cents only where they matter.
