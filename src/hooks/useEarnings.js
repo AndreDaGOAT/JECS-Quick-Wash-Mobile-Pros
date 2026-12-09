@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback } from "react";
-import { fetchTotals, fetchPeriods, fetchBalance, GRAINS } from "../lib/earnings";
+import { fetchTotals, fetchPeriods, fetchBalance, requestPayout, GRAINS }
+  from "../lib/earnings";
 
 export function useEarnings(session) {
   const [grain,   setGrain]   = useState("day");
@@ -8,6 +9,7 @@ export function useEarnings(session) {
   const [balance, setBalance] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error,   setError]   = useState(null);
+  const [cashingOut, setCashingOut] = useState(false);
 
   const accessToken = session?.access_token;
 
@@ -44,5 +46,23 @@ export function useEarnings(session) {
 
   useEffect(() => { load(); }, [load]);
 
-  return { grain, setGrain, totals, periods, balance, loading, error, reload: load };
+  // Cash out everything currently payable. Guarded against a double tap: the
+  // button disables while this runs, but a slow signal makes two taps easy and
+  // two requests would try to reserve the same earnings twice.
+  const cashOut = useCallback(async () => {
+    if (!accessToken || cashingOut) return { success: false };
+    setCashingOut(true);
+    try {
+      const res = await requestPayout(accessToken);
+      // Reload either way: on success the balance has moved, and on a refusal
+      // the reason shown on screen may already be out of date.
+      await load();
+      return res;
+    } finally {
+      setCashingOut(false);
+    }
+  }, [accessToken, cashingOut, load]);
+
+  return { grain, setGrain, totals, periods, balance, loading, error,
+           reload: load, cashOut, cashingOut };
 }
