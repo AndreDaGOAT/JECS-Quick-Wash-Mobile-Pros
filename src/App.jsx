@@ -15,17 +15,18 @@ import Earnings     from "./components/Earnings";
 // ── Map auto-fitter ───────────────────────────────────────────────────────────
 function MapFitter({ jobs }) {
   const map = useMap();
+  // Only jobs with real coordinates. A null pair here makes Leaflet throw and
+  // the whole map stops drawing, which is why these used to be discarded
+  // upstream; they are kept now and skipped at the point that cannot use them.
+  const points = jobs.filter(j => j.mappable).map(j => [j.latitude, j.longitude]);
   useEffect(() => {
-    if (!jobs.length) return;
+    if (!points.length) return;
     setTimeout(() => {
       try {
-        map.fitBounds(
-          jobs.map(j => [j.latitude, j.longitude]),
-          { padding: [40, 40] }
-        );
+        map.fitBounds(points, { padding: [40, 40] });
       } catch (_) {}
     }, 150);
-  }, [jobs.length]);
+  }, [points.length]);
   return null;
 }
 
@@ -85,14 +86,21 @@ function MapView({ auth }) {
 
   const routePoints = useMemo(() => (
     filtered
-      .filter(j => !j.is_claimable && !["Completed","Cancelled","Rescheduled"].includes(j.appointment_status))
+      .filter(j => j.mappable && !j.is_claimable
+                   && !["Completed","Cancelled","Rescheduled"].includes(j.appointment_status))
       .sort((a, b) => (a.scheduled_start || "").localeCompare(b.scheduled_start || ""))
       .map(j => [j.latitude, j.longitude])
   ), [filtered]);
 
-  const mapCenter = filtered.length > 0
-    ? [filtered[0].latitude, filtered[0].longitude]
-    : [35.1495, -90.0490];
+  // Nashville. The old fallback was [35.1495, -90.0490], which is Memphis —
+  // a Pro opening the app with nothing mapped was sent 200 miles west.
+  const firstMappable = filtered.find(j => j.mappable);
+  const mapCenter = firstMappable
+    ? [firstMappable.latitude, firstMappable.longitude]
+    : [36.1627, -86.7816];
+
+  // Real work that the map cannot show. Surfaced rather than dropped.
+  const unmappable = useMemo(() => filtered.filter(j => !j.mappable), [filtered]);
 
   const claimableCount = filtered.filter(j => j.is_claimable).length;
   const myJobsCount    = filtered.filter(j => !j.is_claimable).length;
@@ -242,6 +250,29 @@ function MapView({ auth }) {
             </div>
           </div>
 
+          {/* The hook computed this and nothing showed it, so a load failure
+              looked exactly like a quiet day. */}
+          {error && (
+            <div className="load-error-banner" role="alert">
+              {error}
+              <button type="button" onClick={reload}>Retry</button>
+            </div>
+          )}
+          {view === "map" && unmappable.length > 0 && (
+            <div className="unmappable-banner">
+              <strong>{unmappable.length} job{unmappable.length === 1 ? "" : "s"} can't
+              be put on the map</strong> — no coordinates saved for the address.
+              <ul>
+                {unmappable.map(j => (
+                  <li key={j.appointment_id}>
+                    {j.customer_name}
+                    {j.formatted_address ? ` — ${j.formatted_address}` : ""}
+                    {j.is_claimable ? " (new request)" : ""}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
           {view === "map" ? (
           <MapContainer center={mapCenter} zoom={12} className="job-map">
             <TileLayer
@@ -250,7 +281,7 @@ function MapView({ auth }) {
               attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>'
             />
             <MapFitter jobs={filtered} />
-            {filtered.map(job => (
+            {filtered.filter(j => j.mappable).map(job => (
               <JobMarker
                 key={job.appointment_id}
                 job={job}
