@@ -235,7 +235,15 @@ export async function fetchPendingRequests(accessToken) {
       license_plate:          a.out_license_plate           || "—",
       weather_score:          null,
     }))
-    .filter(r => r.latitude && r.longitude);
+    // A request with no coordinates used to be dropped here. That hid real
+    // work: if geocoding failed when the customer booked, nobody ever saw the
+    // job and nobody could tell it was missing. It is kept now and marked
+    // unmappable — the address is still there to act on, and the map code
+    // skips it rather than the list.
+    .map(r => ({
+      ...r,
+      mappable: Number.isFinite(r.latitude) && Number.isFinite(r.longitude),
+    }));
 }
 
 // ── Fetch the tech's own assigned/active appointments ─────────────────────────
@@ -293,7 +301,13 @@ export async function fetchMyJobs(washProId, profileId, accessToken) {
     };
   }));
 
-  return enriched.filter(j => j.latitude && j.longitude);
+  // Same reasoning as the claimable list, and it matters more here: this is
+  // work already assigned to this Wash Pro. Dropping it for want of a
+  // geocode would take a job off their schedule without telling anyone.
+  return enriched.map(j => ({
+    ...j,
+    mappable: Number.isFinite(j.latitude) && Number.isFinite(j.longitude),
+  }));
 }
 
 // ── Fetch wash pro profile for the logged-in tech ─────────────────────────────
