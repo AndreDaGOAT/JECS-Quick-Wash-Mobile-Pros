@@ -127,9 +127,7 @@ export default function Earnings({ session }) {
           {/* The default, so nobody thinks they have to ask to be paid. */}
           {balance.can_request && !cashResult && (
             <div className="earn-balance-note">
-              {/* Read from settings, so changing payday in the dashboard
-                  changes what the Wash Pro is told. */}
-              You're paid automatically {balance.payday_label || "every week"}
+              You're paid automatically every week
               {balance.payouts_left_today > 0 && (
                 <> · {balance.payouts_left_today} cash-out
                   {balance.payouts_left_today === 1 ? "" : "s"} left today</>
