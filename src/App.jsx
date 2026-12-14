@@ -5,6 +5,7 @@ import "leaflet/dist/leaflet.css";
 import { useAuth }       from "./hooks/useAuth";
 import { useJobs }       from "./hooks/useJobs";
 import { STATUS_COLORS } from "./lib/supabase";
+import { nashvilleToday, scheduledDay } from "./lib/dates";
 import LoginScreen  from "./components/LoginScreen";
 import JobMarker    from "./components/JobMarker";
 import FilterPanel  from "./components/FilterPanel";
@@ -33,7 +34,10 @@ function MapFitter({ jobs }) {
 // ── Default filters ───────────────────────────────────────────────────────────
 const DEFAULT_FILTERS = {
   status:        "all",
-  date:          new Date().toISOString().slice(0, 10),
+  // No date by default. This used to default to today's UTC date, a second
+  // hidden "today only" filter that also hid every request booked for a later
+  // day — even with the checkbox below unticked.
+  date:          "",
   zip:           "",
   customer:      "",
   todayOnly:     true,
@@ -71,14 +75,18 @@ function MapView({ auth }) {
 
   // ── Filter ────────────────────────────────────────────────────────────────
   const filtered = useMemo(() => {
-    const today = new Date().toISOString().slice(0, 10);
+    const today = nashvilleToday();
     return jobs.filter(j => {
       if (!filters.showClaimable && j.is_claimable) return false;
       if (filters.status !== "all" && j.appointment_status !== filters.status) return false;
       if (filters.zip && !(j.zip_code || "").includes(filters.zip)) return false;
-      if (filters.date && !(j.scheduled_start || "").startsWith(filters.date)) return false;
+      // A date the Pro picked applies to everything, open requests included.
+      if (filters.date && scheduledDay(j.scheduled_start) !== filters.date) return false;
       if (filters.customer && !j.customer_name.toLowerCase().includes(filters.customer.toLowerCase())) return false;
-      if (filters.todayOnly && !(j.scheduled_start || "").startsWith(today)) return false;
+      // "Today only" narrows the Pro's OWN schedule. It never hides open
+      // requests: customers book days ahead, and a request the Pro cannot see
+      // is one nobody claims. This is why new requests showed "0 available".
+      if (filters.todayOnly && !j.is_claimable && scheduledDay(j.scheduled_start) !== today) return false;
       if (!filters.showCompleted && j.appointment_status === "Completed") return false;
       return true;
     });
@@ -92,12 +100,22 @@ function MapView({ auth }) {
       .map(j => [j.latitude, j.longitude])
   ), [filtered]);
 
-  // Nashville. The old fallback was [35.1495, -90.0490], which is Memphis —
-  // a Pro opening the app with nothing mapped was sent 200 miles west.
+  // Where the map opens: the first job that has coordinates; otherwise the
+  // Wash Pro's own base (contractors set it in Day Plan); otherwise Memphis,
+  // where the current territories are (38105, 38115, 38119).
+  //
+  // Correction: an earlier change moved this last fallback to Nashville,
+  // calling the original Memphis value a bug. It was right — the territories
+  // are in Memphis — so a Pro with only unmapped jobs got a map of the wrong
+  // city.
   const firstMappable = filtered.find(j => j.mappable);
+  const baseLat = parseFloat(washPro?.base_latitude);
+  const baseLng = parseFloat(washPro?.base_longitude);
   const mapCenter = firstMappable
     ? [firstMappable.latitude, firstMappable.longitude]
-    : [36.1627, -86.7816];
+    : Number.isFinite(baseLat) && Number.isFinite(baseLng)
+      ? [baseLat, baseLng]
+      : [35.1495, -90.0490];
 
   // Real work that the map cannot show. Surfaced rather than dropped.
   const unmappable = useMemo(() => filtered.filter(j => !j.mappable), [filtered]);
