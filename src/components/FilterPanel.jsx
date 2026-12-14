@@ -1,4 +1,3 @@
-
 import { STATUS_PIPELINE } from "../lib/supabase";
 
 export default function FilterPanel({ filters, onChange, jobCount }) {
@@ -63,7 +62,7 @@ export default function FilterPanel({ filters, onChange, jobCount }) {
         <label className="check-row">
           <input type="checkbox" checked={filters.todayOnly}
             onChange={e => set("todayOnly", e.target.checked)} />
-          <span>Today's Jobs Only</span>
+          <span>Today only (my jobs — new requests always show)</span>
         </label>
         <label className="check-row">
           <input type="checkbox" checked={filters.showCompleted}
