@@ -1,8 +1,22 @@
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useRef } from "react";
 import {
   signIn, signOut, fetchProfile, refreshSession,
   getSavedSession, saveSession, clearSession,
 } from "../lib/auth";
+
+// Seconds until a Supabase access token expires (negative once it has).
+function secondsLeft(accessToken) {
+  try {
+    const payload = JSON.parse(atob(accessToken.split(".")[1]));
+    return payload.exp ? payload.exp - Date.now() / 1000 : Infinity;
+  } catch (_) {
+    return -1;   // unreadable token: treat as expired
+  }
+}
+
+// Refresh this long before expiry. Phones pause timers while locked, so the
+// wake-up check below matters as much as the timer.
+const REFRESH_MARGIN_S = 5 * 60;
 
 export function useAuth() {
   const [session,  setSession]  = useState(null);   // Supabase auth session
@@ -52,6 +66,59 @@ export function useAuth() {
       setLoading(false);
     })();
   }, []);
+
+  // ── Keep the session alive while the app is open ──────────────────────────
+  // The token used to be refreshed only when the app first loaded. Supabase
+  // tokens last about an hour, and a Wash Pro keeps the app open in Safari all
+  // day — so after an hour every call was made with a dead token.
+  const refreshing = useRef(false);
+
+  const refreshNow = useCallback(async () => {
+    const current = getSavedSession();
+    if (!current?.refresh_token || refreshing.current) return;
+    refreshing.current = true;
+    try {
+      const refreshed = await refreshSession(current.refresh_token);
+      if (refreshed?.access_token) {
+        saveSession(refreshed);
+        setSession(refreshed);          // useJobs reloads with the new token
+      } else {
+        // Refresh token revoked or expired: only a fresh sign-in can fix it.
+        clearSession();
+        setSession(null);
+        setProfile(null);
+        setError("Your session ended. Please sign in again.");
+      }
+    } finally {
+      refreshing.current = false;
+    }
+  }, []);
+
+  // Timer: refresh a few minutes before the token runs out.
+  useEffect(() => {
+    if (!session?.access_token) return;
+    const wait = Math.max(secondsLeft(session.access_token) - REFRESH_MARGIN_S, 10);
+    const t = setTimeout(refreshNow, wait * 1000);
+    return () => clearTimeout(t);
+  }, [session?.access_token, refreshNow]);
+
+  // Wake-up: a locked phone freezes the timer, so check whenever the app
+  // comes back to the foreground.
+  useEffect(() => {
+    if (!session?.access_token) return;
+    const check = () => {
+      if (document.visibilityState === "visible" &&
+          secondsLeft(session.access_token) < REFRESH_MARGIN_S) {
+        refreshNow();
+      }
+    };
+    document.addEventListener("visibilitychange", check);
+    window.addEventListener("focus", check);
+    return () => {
+      document.removeEventListener("visibilitychange", check);
+      window.removeEventListener("focus", check);
+    };
+  }, [session?.access_token, refreshNow]);
 
   // ── Login ─────────────────────────────────────────────────────────────────
   const login = useCallback(async (email, password) => {
