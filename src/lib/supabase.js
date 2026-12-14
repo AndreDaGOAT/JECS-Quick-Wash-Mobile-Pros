@@ -1,362 +1,366 @@
-import { useState, useMemo, useEffect } from "react";
-import { MapContainer, TileLayer, Polyline, useMap } from "react-leaflet";
-import "leaflet/dist/leaflet.css";
+// ── Supabase config ───────────────────────────────────────────────────────────
+const SB_URL = "https://mylqkbpclcrqorjctjxn.supabase.co";
+const SB_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Im15bHFrYnBjbGNycW9yamN0anhuIiwicm9sZSI6ImFub24iLCJpYXQiOjE3Nzk3MjcxNzgsImV4cCI6MjA5NTMwMzE3OH0.yeZZHm0BEvrJShe8Wek5rfKAwunJQ8byKF1THbtwYYg";
 
-import { useAuth }       from "./hooks/useAuth";
-import { useJobs }       from "./hooks/useJobs";
-import { STATUS_COLORS } from "./lib/supabase";
-import { nashvilleToday, scheduledDay } from "./lib/dates";
-import LoginScreen  from "./components/LoginScreen";
-import JobMarker    from "./components/JobMarker";
-import FilterPanel  from "./components/FilterPanel";
-import MetricsStrip from "./components/MetricsStrip";
-import DayPlan      from "./components/DayPlan";
-import Earnings     from "./components/Earnings";
+// ── T³ Worker config ──────────────────────────────────────────────────────────
+const T3_WORKER_URL = "https://jecs-t3-payment.aarmstrong1234.workers.dev";
 
-// ── Map auto-fitter ───────────────────────────────────────────────────────────
-function MapFitter({ jobs }) {
-  const map = useMap();
-  // Only jobs with real coordinates. A null pair here makes Leaflet throw and
-  // the whole map stops drawing, which is why these used to be discarded
-  // upstream; they are kept now and skipped at the point that cannot use them.
-  const points = jobs.filter(j => j.mappable).map(j => [j.latitude, j.longitude]);
-  useEffect(() => {
-    if (!points.length) return;
-    setTimeout(() => {
-      try {
-        map.fitBounds(points, { padding: [40, 40] });
-      } catch (_) {}
-    }, 150);
-  }, [points.length]);
-  return null;
+function headers(accessToken) {
+  // Every call through here is made on behalf of a signed-in Wash Pro. With no
+  // token it used to go out as the public anonymous key instead, so the
+  // database answered "nobody is signed in" — fetch_claimable_appointments()
+  // returned no rows and no error, which looked exactly like an RLS block.
+  // Failing loudly puts the real reason in the error banner.
+  if (!accessToken) {
+    throw new Error("You've been signed out. Please sign in again.");
+  }
+  return {
+    apikey:         SB_KEY,
+    Authorization:  `Bearer ${accessToken}`,
+    "Content-Type": "application/json",
+    Prefer:         "return=representation",
+  };
 }
 
-// ── Default filters ───────────────────────────────────────────────────────────
-const DEFAULT_FILTERS = {
-  status:        "all",
-  // No date by default. This used to default to today's UTC date, a second
-  // hidden "today only" filter that also hid every request booked for a later
-  // day — even with the checkbox below unticked.
-  date:          "",
-  zip:           "",
-  customer:      "",
-  todayOnly:     true,
-  showCompleted: false,
-  showClaimable: true,
+export async function sbGet(path, accessToken) {
+  const res = await fetch(`${SB_URL}/rest/v1/${path}`, {
+    headers: headers(accessToken),
+  });
+  if (!res.ok) throw new Error(`GET ${res.status}: ${await res.text()}`);
+  const txt = await res.text();
+  return txt ? JSON.parse(txt) : [];
+}
+
+export async function sbPatch(path, body, accessToken) {
+  const res = await fetch(`${SB_URL}/rest/v1/${path}`, {
+    method:  "PATCH",
+    headers: headers(accessToken),
+    body:    JSON.stringify(body),
+  });
+  if (!res.ok) throw new Error(`PATCH ${res.status}: ${await res.text()}`);
+}
+
+// ── Call a Supabase RPC function ──────────────────────────────────────────────
+export async function sbRpc(fn, params, accessToken) {
+  const res = await fetch(`${SB_URL}/rest/v1/rpc/${fn}`, {
+    method:  "POST",
+    headers: headers(accessToken),
+    body:    JSON.stringify(params),
+  });
+  const txt = await res.text();
+  const data = txt ? JSON.parse(txt) : null;
+  if (!res.ok) {
+    const msg = data?.message || data?.error || `RPC error ${res.status}`;
+    throw new Error(msg);
+  }
+  return data;
+}
+
+// ── Trigger Stripe capture via T³ Worker (requires the Wash Pro's login) ─────
+// Reports the outcome instead of swallowing it. Never throws: a failed capture
+// must not undo a status change that has already been saved.
+async function triggerCapture(appointment_id, accessToken) {
+  if (!appointment_id || !accessToken) {
+    console.warn("[T³] capture skipped — missing appointment or login");
+    return { ok: false, reason: "missing appointment or login" };
+  }
+  try {
+    const res = await fetch(`${T3_WORKER_URL}/capture`, {
+      method:  "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization:  `Bearer ${accessToken}`,
+      },
+      body: JSON.stringify({ appointment_id }),
+    });
+    if (res.ok) {
+      console.log("[T³] capture ok");
+      return { ok: true };
+    }
+    let detail = "";
+    try { detail = (await res.json())?.error || ""; } catch (_) {}
+    console.error("[T³] capture failed:", res.status, detail);
+    return { ok: false, status: res.status,
+             reason: detail || `capture failed (${res.status})` };
+  } catch (err) {
+    console.error("[T³] capture network error:", err.message);
+    return { ok: false, reason: err.message || "network error" };
+  }
+}
+
+// ── Status pipeline ───────────────────────────────────────────────────────────
+export const STATUS_PIPELINE = [
+  "Requested", "Confirmed", "En Route",
+  "In Progress", "Quality Check", "Completed",
+];
+
+export const STATUS_COLORS = {
+  "Requested":     "#7A90B0",
+  "Confirmed":     "#0284C7",
+  "En Route":      "#8B5CF6",
+  "In Progress":   "#F59E0B",
+  "Quality Check": "#D4A843",
+  "Completed":     "#10B981",
+  "Cancelled":     "#EF4444",
+  "Rescheduled":   "#6B7280",
+  // Service request statuses
+  "Pending":       "#F59E0B",
+  "Assigned":      "#0284C7",
 };
 
-// ── Splash ────────────────────────────────────────────────────────────────────
-function Splash({ message = "Loading…" }) {
-  return (
-    <div className="splash">
-      <div className="splash-logo">
-        <span className="logo-jecs">JECS</span>
-        <span className="logo-sub">Quick Wash</span>
-      </div>
-      <div className="splash-loading">{message}</div>
-    </div>
-  );
+export function nextStatus(current) {
+  const idx = STATUS_PIPELINE.indexOf(current);
+  return idx >= 0 && idx < STATUS_PIPELINE.length - 1
+    ? STATUS_PIPELINE[idx + 1]
+    : null;
 }
 
-// ── Authenticated map view ────────────────────────────────────────────────────
-function MapView({ auth }) {
-  const {
-    jobs, washPro, loading: jobsLoading,
-    isSample, lastUpdated, error,
-    reload, claimJob, advanceStatus,
-  } = useJobs(auth.session, auth.profile);
+// ── Claim a service request via RPC ──────────────────────────────────────────
+// RPC returns jsonb: { success, wash_pro_id, request_id, appointment_id }
+// On success we re-fetch the appointment with full customer details so the
+// map marker immediately flips from anonymized → real info.
+export async function claimServiceRequest(requestId, accessToken) {
+  const result = await sbRpc(
+    "claim_service_request",
+    { p_request_id: requestId },
+    accessToken
+  );
 
-  const [filters,     setFilters] = useState(DEFAULT_FILTERS);
-  const [toast,       setToast]   = useState(null);
-  const [sidebarOpen, setSidebar] = useState(true);
-  const [view,        setView]    = useState("map");   // "map" | "day" | "earnings"
+  // result is jsonb — either a plain object or wrapped in an array
+  const row = Array.isArray(result) ? result[0] : result;
 
-  const canClaim = washPro?.onboarding_status === "approved" && washPro?.active === true;
-
-  // ── Filter ────────────────────────────────────────────────────────────────
-  const filtered = useMemo(() => {
-    const today = nashvilleToday();
-    return jobs.filter(j => {
-      if (!filters.showClaimable && j.is_claimable) return false;
-      if (filters.status !== "all" && j.appointment_status !== filters.status) return false;
-      if (filters.zip && !(j.zip_code || "").includes(filters.zip)) return false;
-      // A date the Pro picked applies to everything, open requests included.
-      if (filters.date && scheduledDay(j.scheduled_start) !== filters.date) return false;
-      if (filters.customer && !j.customer_name.toLowerCase().includes(filters.customer.toLowerCase())) return false;
-      // "Today only" narrows the Pro's OWN schedule. It never hides open
-      // requests: customers book days ahead, and a request the Pro cannot see
-      // is one nobody claims. This is why new requests showed "0 available".
-      if (filters.todayOnly && !j.is_claimable && scheduledDay(j.scheduled_start) !== today) return false;
-      if (!filters.showCompleted && j.appointment_status === "Completed") return false;
-      return true;
-    });
-  }, [jobs, filters]);
-
-  const routePoints = useMemo(() => (
-    filtered
-      .filter(j => j.mappable && !j.is_claimable
-                   && !["Completed","Cancelled","Rescheduled"].includes(j.appointment_status))
-      .sort((a, b) => (a.scheduled_start || "").localeCompare(b.scheduled_start || ""))
-      .map(j => [j.latitude, j.longitude])
-  ), [filtered]);
-
-  // Where the map opens: the first job that has coordinates; otherwise the
-  // Wash Pro's own base (contractors set it in Day Plan); otherwise Memphis,
-  // where the current territories are (38105, 38115, 38119).
-  //
-  // Correction: an earlier change moved this last fallback to Nashville,
-  // calling the original Memphis value a bug. It was right — the territories
-  // are in Memphis — so a Pro with only unmapped jobs got a map of the wrong
-  // city.
-  const firstMappable = filtered.find(j => j.mappable);
-  const baseLat = parseFloat(washPro?.base_latitude);
-  const baseLng = parseFloat(washPro?.base_longitude);
-  const mapCenter = firstMappable
-    ? [firstMappable.latitude, firstMappable.longitude]
-    : Number.isFinite(baseLat) && Number.isFinite(baseLng)
-      ? [baseLat, baseLng]
-      : [35.1495, -90.0490];
-
-  // Real work that the map cannot show. Surfaced rather than dropped.
-  const unmappable = useMemo(() => filtered.filter(j => !j.mappable), [filtered]);
-
-  const claimableCount = filtered.filter(j => j.is_claimable).length;
-  const myJobsCount    = filtered.filter(j => !j.is_claimable).length;
-
-  function showToast(msg, type = "success", ms = 3500) {
-    setToast({ msg, type });
-    setTimeout(() => setToast(null), ms);
+  if (!row?.success) {
+    const msg = row?.error || "Claim failed — request may have been taken.";
+    throw new Error(msg);
   }
 
-  async function handleAdvance(job, newStatus) {
+  // Reload the now-claimed appointment so the caller gets full customer details
+  if (row.appointment_id) {
     try {
-      const result = await advanceStatus(job, newStatus);
-
-      // The status change and the payment are separate things, and the status
-      // one has already saved. A plain tick here used to be shown even when
-      // the card was never charged, which is how jobs went uncollected
-      // without anyone knowing. Say what actually happened — but keep it
-      // reassuring, because the nightly sweep does pick these up and there is
-      // nothing for the Wash Pro to do about it in the driveway.
-      if (result?.capture && !result.capture.ok) {
-        showToast(
-          `✓ ${job.customer_name} → ${newStatus} · payment didn't go through ` +
-          `yet — it'll be collected automatically.`,
-          "warn", 6000
-        );
-      } else {
-        showToast(`✓ ${job.customer_name} → ${newStatus}`);
+      const appts = await sbGet(
+        `appointments?appointment_id=eq.${row.appointment_id}` +
+        `&select=*,customers(full_name,formatted_address,latitude,longitude,zip_code,phone_number,email)` +
+        `&limit=1`,
+        accessToken
+      );
+      const appt = appts?.[0];
+      if (appt) {
+        const c = appt.customers || {};
+        return {
+          appointment_id:        appt.appointment_id,
+          service_request_id:    appt.service_request_id,
+          request_id:            appt.service_request_id,
+          assigned_employee_id:  appt.assigned_employee_id,
+          appointment_status:    appt.appointment_status,
+          is_claimable:          false,
+          scheduled_start:       appt.scheduled_start,
+          preferred_time_window: appt.preferred_time_window,
+          customer_notes:        appt.customer_notes,
+          customer_name:         c.full_name          || "Customer",
+          formatted_address:     c.formatted_address  || "",
+          phone_number:          c.phone_number        || "",
+          email:                 c.email               || "",
+          latitude:              parseFloat(c.latitude)  || null,
+          longitude:             parseFloat(c.longitude) || null,
+          zip_code:              c.zip_code            || "",
+        };
       }
-    } catch (err) {
-      showToast(`Failed: ${err.message}`, "error");
-    }
+    } catch (_) {}
   }
 
-  async function handleClaim(job) {
-    if (!canClaim && !isSample) {
-      showToast("Your account must be approved before claiming jobs.", "error");
-      return;
-    }
-    try {
-      await claimJob(job);
-      showToast("🎉 Job claimed! It's now in your Confirmed jobs.");
-    } catch (err) {
-      showToast(err.message || "Could not claim — try again.", "error");
-      throw err;
-    }
-  }
-
-  return (
-    <div className="app-shell">
-      {/* ── Header ─────────────────────────────────────────────── */}
-      <header className="pro-header">
-        <div className="header-left">
-          <button className="sidebar-toggle"
-            onClick={() => setSidebar(v => !v)}
-            aria-label="Toggle filters">
-            {sidebarOpen ? "◀" : "▶"}
-          </button>
-          <div>
-            <p className="eyebrow">Field Operations · JECS Quick Wash</p>
-            <h1>Mobile Wash Pro</h1>
-          </div>
-        </div>
-
-        <div className="header-right">
-          {isSample && <span className="sample-badge">Sample Data</span>}
-          {!canClaim && !isSample && (
-            <span className="warn-badge" title="Complete onboarding to claim jobs">
-              ⚠ Pending Approval
-            </span>
-          )}
-          {claimableCount > 0 && (
-            <span className="available-badge">⚡ {claimableCount} Available</span>
-          )}
-          <div className="user-chip">
-            <span className="user-avatar">
-              {(auth.profile?.full_name || auth.profile?.email || "?")[0].toUpperCase()}
-            </span>
-            <span className="user-name">
-              {auth.profile?.full_name || auth.profile?.email}
-            </span>
-            <span className="user-role">
-              {washPro?.worker_type === "independent_contractor" ? "Contractor" : auth.profile?.role}
-            </span>
-          </div>
-          <button className="btn-refresh" onClick={reload} disabled={jobsLoading}
-            title="Refresh">
-            {jobsLoading ? "⟳" : "↻"}
-            <span className="btn-refresh-label">&nbsp;Refresh</span>
-          </button>
-          <button className="btn-signout" onClick={auth.logout} title="Sign Out">
-            ⏻
-            <span className="btn-signout-label">&nbsp;Sign Out</span>
-          </button>
-        </div>
-      </header>
-
-      {/* ── Body ───────────────────────────────────────────────── */}
-      <div className="map-workspace">
-        {/* Backdrop — closes filter panel on mobile when tapped */}
-        {sidebarOpen && (
-          <div className="filter-backdrop"
-            onClick={() => setSidebar(false)}
-            aria-hidden="true"
-          />
-        )}
-
-        {sidebarOpen && (
-          <FilterPanel
-            filters={filters}
-            onChange={setFilters}
-            jobCount={filtered.length}
-            claimableCount={claimableCount}
-            myJobsCount={myJobsCount}
-          />
-        )}
-
-        <div className="map-panel">
-          <div className="map-toolbar">
-            <span className="toolbar-title">
-              {jobsLoading
-                ? "Loading jobs…"
-                : `${claimableCount} available · ${myJobsCount} assigned`}
-            </span>
-            <div className="toolbar-right">
-              <div className="view-toggle">
-                <button type="button"
-                  className={view === "map" ? "active" : ""}
-                  onClick={() => setView("map")}>Map</button>
-                <button type="button"
-                  className={view === "day" ? "active" : ""}
-                  onClick={() => setView("day")}>My Day</button>
-                <button type="button"
-                  className={view === "earnings" ? "active" : ""}
-                  onClick={() => setView("earnings")}>Earnings</button>
-              </div>
-              {view === "map" && (
-              <select
-                value={filters.status}
-                onChange={e => setFilters(f => ({ ...f, status: e.target.value }))}
-                className="compact-filter">
-                <option value="all">All Statuses</option>
-                <option value="Pending">Pending (Claimable)</option>
-                {["Requested","Confirmed","En Route","In Progress","Quality Check","Completed","Cancelled"]
-                  .map(s => <option key={s} value={s}>{s}</option>)}
-              </select>
-              )}
-            </div>
-          </div>
-
-          {/* The hook computed this and nothing showed it, so a load failure
-              looked exactly like a quiet day. */}
-          {error && (
-            <div className="load-error-banner" role="alert">
-              {error}
-              <button type="button" onClick={reload}>Retry</button>
-            </div>
-          )}
-          {view === "map" && unmappable.length > 0 && (
-            <div className="unmappable-banner">
-              <strong>{unmappable.length} job{unmappable.length === 1 ? "" : "s"} can't
-              be put on the map</strong> — no coordinates saved for the address.
-              <ul>
-                {unmappable.map(j => (
-                  <li key={j.appointment_id}>
-                    {j.customer_name}
-                    {j.formatted_address ? ` — ${j.formatted_address}` : ""}
-                    {j.is_claimable ? " (new request)" : ""}
-                  </li>
-                ))}
-              </ul>
-            </div>
-          )}
-          {view === "map" ? (
-          <MapContainer center={mapCenter} zoom={12} className="job-map">
-            <TileLayer
-              url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
-              maxZoom={19}
-              attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>'
-            />
-            <MapFitter jobs={filtered} />
-            {filtered.filter(j => j.mappable).map(job => (
-              <JobMarker
-                key={job.appointment_id}
-                job={job}
-                onAdvance={handleAdvance}
-                onClaim={handleClaim}
-                isSample={isSample}
-              />
-            ))}
-            {routePoints.length > 1 && (
-              <Polyline
-                positions={routePoints}
-                color="#0284C7"
-                weight={3}
-                opacity={0.7}
-                dashArray="8 10"
-              />
-            )}
-          </MapContainer>
-          ) : view === "day" ? (
-            <DayPlan
-              session={auth.session}
-              onClaim={handleClaim}
-              canClaim={canClaim || isSample}
-            />
-          ) : (
-            <Earnings session={auth.session} />
-          )}
-
-          {view === "map" && <MetricsStrip jobs={jobs} lastUpdated={lastUpdated} />}
-        </div>
-      </div>
-
-      {toast && (
-        <div className={`toast toast-${toast.type}`}>{toast.msg}</div>
-      )}
-    </div>
-  );
+  // Fallback: return minimal claim confirmation
+  return { success: true, request_id: row.request_id, appointment_id: row.appointment_id };
 }
 
-// ── Root App — handles auth gating ───────────────────────────────────────────
-export default function App() {
-  const auth = useAuth();
+// ── Advance appointment status + sync service_request ────────────────────────
+export async function advanceJobStatus(job, newStatus, accessToken) {
+  // Client-side ownership guard — prevents the API call entirely
+  // if the job isn't assigned to this wash pro.
+  // The RLS policy enforces this server-side as the real protection.
+  if (job.assigned_employee_id && job._current_wash_pro_id &&
+      job.assigned_employee_id !== job._current_wash_pro_id) {
+    throw new Error("This job is assigned to another Wash Pro.");
+  }
 
-  // Restoring saved session
-  if (auth.loading) return <Splash message="Restoring session…" />;
-
-  // Not logged in — show login screen
-  if (!auth.isAuthenticated) {
-    return (
-      <LoginScreen
-        onLogin={auth.login}
-        loading={auth.loading}
-        error={auth.error}
-      />
+  await sbPatch(
+    `appointments?appointment_id=eq.${job.appointment_id}`,
+    { appointment_status: newStatus },
+    accessToken
+  );
+  if (job.service_request_id) {
+    await sbPatch(
+      `service_requests?request_id=eq.${job.service_request_id}`,
+      { status: newStatus },
+      accessToken
     );
   }
 
-  // Authenticated — show map
-  return <MapView auth={auth} />;
+  // Capture after the status is saved; the Worker checks the status itself.
+  // Fires on Completed too, as a safe retry if the first attempt failed.
+  //
+  // Awaited deliberately. This used to be fire-and-forget: the status saved,
+  // the request went out unawaited, and if the handset locked or lost signal
+  // on the walk back to the van the capture went with it — silently, because
+  // the failure only ever reached a console nobody reads. Eight completed jobs
+  // went uncollected that way before anyone noticed. The outcome is returned
+  // now so the Wash Pro can be told, and the Worker's nightly sweep collects
+  // whatever still slips through.
+  let capture = null;
+  if ((newStatus === "Quality Check" || newStatus === "Completed") && job.appointment_id) {
+    capture = await triggerCapture(job.appointment_id, accessToken);
+  }
+  return { capture };
 }
+
+// ── Fetch claimable appointments for this Wash Pro's territory ────────────────
+// Calls fetch_claimable_appointments() RPC which:
+//   - Filters to appointments with status "Requested" and no assigned_employee_id
+//   - Restricts to zip codes in this Wash Pro's wash_pro_territories
+//   - All unassigned Wash Pros in the territory see the same list (Uber-style)
+//   - First to call claimServiceRequest wins
+export async function fetchPendingRequests(accessToken) {
+  const rows = await sbRpc("fetch_claimable_appointments", {}, accessToken);
+
+  return (rows || [])
+    .map(a => ({
+      // RPC returns out_-prefixed columns to avoid PostgreSQL name collisions
+      appointment_id:         a.out_appointment_id,
+      request_id:             a.out_service_request_id,
+      service_request_number: a.out_service_request_number || "—",
+      appointment_status:     "Requested",
+      is_claimable:           true,
+      scheduled_start:        a.out_scheduled_start         || null,
+      preferred_time_window:  a.out_preferred_time_window   || null,
+      customer_notes:         a.out_customer_notes          || null,
+      cluster_key:            a.out_cluster_key             || null,
+      customer_name:          a.out_customer_name           || "New Request",
+      formatted_address:      a.out_formatted_address       || "",
+      phone_number:           "",   // hidden until claimed
+      latitude:               parseFloat(a.out_latitude)    || null,
+      longitude:              parseFloat(a.out_longitude)   || null,
+      zip_code:               a.out_zip_code                || "",
+      vehicle_type:           a.out_vehicle_type            || "—",
+      license_plate:          a.out_license_plate           || "—",
+      weather_score:          null,
+    }))
+    // A request with no coordinates used to be dropped here. That hid real
+    // work: if geocoding failed when the customer booked, nobody ever saw the
+    // job and nobody could tell it was missing. It is kept now and marked
+    // unmappable — the address is still there to act on, and the map code
+    // skips it rather than the list.
+    .map(r => ({
+      ...r,
+      mappable: Number.isFinite(r.latitude) && Number.isFinite(r.longitude),
+    }));
+}
+
+// ── Fetch the tech's own assigned/active appointments ─────────────────────────
+export async function fetchMyJobs(washProId, profileId, accessToken) {
+  // assigned_employee_id FK → wash_pro_profiles.wash_pro_id
+  // so filter by washProId (uuid) not profileId
+  const appts = await sbGet(
+    `appointments?select=*,customers(full_name,formatted_address,latitude,longitude,zip_code,phone_number,email)&assigned_employee_id=eq.${washProId}&appointment_status=neq.Cancelled&appointment_status=neq.Rescheduled&order=scheduled_start.asc&limit=200`,
+    accessToken
+  );
+
+  // Enrich with vehicle data
+  const enriched = await Promise.all((appts || []).map(async a => {
+    let vehicleType = null, licensePlate = null;
+
+    if (a.service_request_id) {
+      try {
+        const srs = await sbGet(
+          `service_requests?request_id=eq.${a.service_request_id}&select=vehicle_id&limit=1`,
+          accessToken
+        );
+        const vid = srs?.[0]?.vehicle_id;
+        if (vid) {
+          const vehs = await sbGet(
+            `vehicles?vehicle_id=eq.${vid}&select=vehicle_type,license_plate&limit=1`,
+            accessToken
+          );
+          vehicleType  = vehs?.[0]?.vehicle_type  || null;
+          licensePlate = vehs?.[0]?.license_plate || null;
+        }
+      } catch (_) {}
+    }
+
+    const c = a.customers || {};
+    return {
+      appointment_id:        a.appointment_id,
+      service_request_id:    a.service_request_id,
+      assigned_employee_id:  a.assigned_employee_id,
+      _current_wash_pro_id:  washProId || null,
+      appointment_status:    a.appointment_status || "Requested",
+      scheduled_start:       a.scheduled_start,
+      preferred_time_window: a.preferred_time_window,
+      customer_notes:        a.customer_notes,
+      weather_score:         a.weather_score,
+      is_claimable:          false,
+      customer_name:         c.full_name         || "Unknown",
+      formatted_address:     c.formatted_address || "",
+      phone_number:          c.phone_number       || "",
+      email:                 c.email              || "",
+      latitude:              parseFloat(c.latitude)  || null,
+      longitude:             parseFloat(c.longitude) || null,
+      zip_code:              c.zip_code           || "",
+      vehicle_type:          vehicleType          || "—",
+      license_plate:         licensePlate         || "—",
+    };
+  }));
+
+  // Same reasoning as the claimable list, and it matters more here: this is
+  // work already assigned to this Wash Pro. Dropping it for want of a
+  // geocode would take a job off their schedule without telling anyone.
+  return enriched.map(j => ({
+    ...j,
+    mappable: Number.isFinite(j.latitude) && Number.isFinite(j.longitude),
+  }));
+}
+
+// ── Fetch wash pro profile for the logged-in tech ─────────────────────────────
+export async function fetchWashProProfile(profileId, accessToken) {
+  const rows = await sbGet(
+    `wash_pro_profiles?profile_id=eq.${profileId}&select=wash_pro_id,worker_type,onboarding_status,active,w9_status,base_latitude,base_longitude&limit=1`,
+    accessToken
+  );
+  return rows?.[0] || null;
+}
+
+// ── Sample fallback data (Memphis) ────────────────────────────────────────────
+export const SAMPLE_JOBS = [
+  {
+    appointment_id: "s-pending-1", request_id: "s-pending-1",
+    service_request_number: "JECS-SAMPLE-001",
+    appointment_status: "Pending", is_claimable: true,
+    customer_name: "New Request — East Memphis",
+    formatted_address: "1234 Poplar Ave, Memphis, TN 38104",
+    phone_number: "", latitude: 35.1494, longitude: -90.0490,
+    zip_code: "38104",
+    scheduled_start: `${new Date().toISOString().slice(0,10)}T10:00:00`,
+    customer_notes: "Silver sedan in lot B", vehicle_type: "—", license_plate: "—",
+  },
+  {
+    appointment_id: "s-pending-2", request_id: "s-pending-2",
+    service_request_number: "JECS-SAMPLE-002",
+    appointment_status: "Pending", is_claimable: true,
+    customer_name: "New Request — Midtown",
+    formatted_address: "789 Union Ave, Memphis, TN 38103",
+    phone_number: "", latitude: 35.1456, longitude: -90.0520,
+    zip_code: "38103",
+    scheduled_start: `${new Date().toISOString().slice(0,10)}T14:00:00`,
+    customer_notes: null, vehicle_type: "—", license_plate: "—",
+  },
+  {
+    appointment_id: "s-assigned-1",
+    appointment_status: "Confirmed", is_claimable: false,
+    customer_name: "DeShawn Brown",
+    formatted_address: "456 Madison Ave, Memphis, TN 38103",
+    phone_number: "(901) 555-0303",
+    latitude: 35.1470, longitude: -90.0480, zip_code: "38103",
+    scheduled_start: `${new Date().toISOString().slice(0,10)}T12:00:00`,
+    preferred_time_window: "11AM-2PM",
+    vehicle_type: "2019 Silver Ford F-150", license_plate: "TN-DEF789",
+    customer_notes: null, weather_score: 88,
+  },
+];
