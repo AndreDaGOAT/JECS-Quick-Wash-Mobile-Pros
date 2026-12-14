@@ -1,344 +1,1153 @@
-import { useState, useMemo, useEffect } from "react";
-import { MapContainer, TileLayer, Polyline, useMap } from "react-leaflet";
-import "leaflet/dist/leaflet.css";
-
-import { useAuth }       from "./hooks/useAuth";
-import { useJobs }       from "./hooks/useJobs";
-import { STATUS_COLORS } from "./lib/supabase";
-import LoginScreen  from "./components/LoginScreen";
-import JobMarker    from "./components/JobMarker";
-import FilterPanel  from "./components/FilterPanel";
-import MetricsStrip from "./components/MetricsStrip";
-import DayPlan      from "./components/DayPlan";
-import Earnings     from "./components/Earnings";
-
-// ── Map auto-fitter ───────────────────────────────────────────────────────────
-function MapFitter({ jobs }) {
-  const map = useMap();
-  // Only jobs with real coordinates. A null pair here makes Leaflet throw and
-  // the whole map stops drawing, which is why these used to be discarded
-  // upstream; they are kept now and skipped at the point that cannot use them.
-  const points = jobs.filter(j => j.mappable).map(j => [j.latitude, j.longitude]);
-  useEffect(() => {
-    if (!points.length) return;
-    setTimeout(() => {
-      try {
-        map.fitBounds(points, { padding: [40, 40] });
-      } catch (_) {}
-    }, 150);
-  }, [points.length]);
-  return null;
+/* ── JECS Mobile Wash Pro · index.css (mobile-first v2) ────────────────────── */
+:root {
+  --bg:           #EDF3F8;
+  --surface:      #ffffff;
+  --surface-soft: #F4F8FB;
+  --text:         #172033;
+  --muted:        #65738A;
+  --line:         #D9E2EC;
+  --brand:        #0F4C81;
+  --brand-dark:   #0B355A;
+  --accent:       #0284C7;
+  --gold:         #D4A843;
 }
 
-// ── Default filters ───────────────────────────────────────────────────────────
-const DEFAULT_FILTERS = {
-  status:        "all",
-  date:          new Date().toISOString().slice(0, 10),
-  zip:           "",
-  customer:      "",
-  todayOnly:     true,
-  showCompleted: false,
-  showClaimable: true,
-};
+*, *::before, *::after { box-sizing: border-box; }
 
-// ── Splash ────────────────────────────────────────────────────────────────────
-function Splash({ message = "Loading…" }) {
-  return (
-    <div className="splash">
-      <div className="splash-logo">
-        <span className="logo-jecs">JECS</span>
-        <span className="logo-sub">Quick Wash</span>
-      </div>
-      <div className="splash-loading">{message}</div>
-    </div>
-  );
+html, body, #root {
+  height: 100%;
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
 }
 
-// ── Authenticated map view ────────────────────────────────────────────────────
-function MapView({ auth }) {
-  const {
-    jobs, washPro, loading: jobsLoading,
-    isSample, lastUpdated, error,
-    reload, claimJob, advanceStatus,
-  } = useJobs(auth.session, auth.profile);
-
-  const [filters,     setFilters] = useState(DEFAULT_FILTERS);
-  const [toast,       setToast]   = useState(null);
-  const [sidebarOpen, setSidebar] = useState(true);
-  const [view,        setView]    = useState("map");   // "map" | "day" | "earnings"
-
-  const canClaim = washPro?.onboarding_status === "approved" && washPro?.active === true;
-
-  // ── Filter ────────────────────────────────────────────────────────────────
-  const filtered = useMemo(() => {
-    const today = new Date().toISOString().slice(0, 10);
-    return jobs.filter(j => {
-      if (!filters.showClaimable && j.is_claimable) return false;
-      if (filters.status !== "all" && j.appointment_status !== filters.status) return false;
-      if (filters.zip && !(j.zip_code || "").includes(filters.zip)) return false;
-      if (filters.date && !(j.scheduled_start || "").startsWith(filters.date)) return false;
-      if (filters.customer && !j.customer_name.toLowerCase().includes(filters.customer.toLowerCase())) return false;
-      if (filters.todayOnly && !(j.scheduled_start || "").startsWith(today)) return false;
-      if (!filters.showCompleted && j.appointment_status === "Completed") return false;
-      return true;
-    });
-  }, [jobs, filters]);
-
-  const routePoints = useMemo(() => (
-    filtered
-      .filter(j => j.mappable && !j.is_claimable
-                   && !["Completed","Cancelled","Rescheduled"].includes(j.appointment_status))
-      .sort((a, b) => (a.scheduled_start || "").localeCompare(b.scheduled_start || ""))
-      .map(j => [j.latitude, j.longitude])
-  ), [filtered]);
-
-  // Nashville. The old fallback was [35.1495, -90.0490], which is Memphis —
-  // a Pro opening the app with nothing mapped was sent 200 miles west.
-  const firstMappable = filtered.find(j => j.mappable);
-  const mapCenter = firstMappable
-    ? [firstMappable.latitude, firstMappable.longitude]
-    : [36.1627, -86.7816];
-
-  // Real work that the map cannot show. Surfaced rather than dropped.
-  const unmappable = useMemo(() => filtered.filter(j => !j.mappable), [filtered]);
-
-  const claimableCount = filtered.filter(j => j.is_claimable).length;
-  const myJobsCount    = filtered.filter(j => !j.is_claimable).length;
-
-  function showToast(msg, type = "success", ms = 3500) {
-    setToast({ msg, type });
-    setTimeout(() => setToast(null), ms);
-  }
-
-  async function handleAdvance(job, newStatus) {
-    try {
-      const result = await advanceStatus(job, newStatus);
-
-      // The status change and the payment are separate things, and the status
-      // one has already saved. A plain tick here used to be shown even when
-      // the card was never charged, which is how jobs went uncollected
-      // without anyone knowing. Say what actually happened — but keep it
-      // reassuring, because the nightly sweep does pick these up and there is
-      // nothing for the Wash Pro to do about it in the driveway.
-      if (result?.capture && !result.capture.ok) {
-        showToast(
-          `✓ ${job.customer_name} → ${newStatus} · payment didn't go through ` +
-          `yet — it'll be collected automatically.`,
-          "warn", 6000
-        );
-      } else {
-        showToast(`✓ ${job.customer_name} → ${newStatus}`);
-      }
-    } catch (err) {
-      showToast(`Failed: ${err.message}`, "error");
-    }
-  }
-
-  async function handleClaim(job) {
-    if (!canClaim && !isSample) {
-      showToast("Your account must be approved before claiming jobs.", "error");
-      return;
-    }
-    try {
-      await claimJob(job);
-      showToast("🎉 Job claimed! It's now in your Confirmed jobs.");
-    } catch (err) {
-      showToast(err.message || "Could not claim — try again.", "error");
-      throw err;
-    }
-  }
-
-  return (
-    <div className="app-shell">
-      {/* ── Header ─────────────────────────────────────────────── */}
-      <header className="pro-header">
-        <div className="header-left">
-          <button className="sidebar-toggle"
-            onClick={() => setSidebar(v => !v)}
-            aria-label="Toggle filters">
-            {sidebarOpen ? "◀" : "▶"}
-          </button>
-          <div>
-            <p className="eyebrow">Field Operations · JECS Quick Wash</p>
-            <h1>Mobile Wash Pro</h1>
-          </div>
-        </div>
-
-        <div className="header-right">
-          {isSample && <span className="sample-badge">Sample Data</span>}
-          {!canClaim && !isSample && (
-            <span className="warn-badge" title="Complete onboarding to claim jobs">
-              ⚠ Pending Approval
-            </span>
-          )}
-          {claimableCount > 0 && (
-            <span className="available-badge">⚡ {claimableCount} Available</span>
-          )}
-          <div className="user-chip">
-            <span className="user-avatar">
-              {(auth.profile?.full_name || auth.profile?.email || "?")[0].toUpperCase()}
-            </span>
-            <span className="user-name">
-              {auth.profile?.full_name || auth.profile?.email}
-            </span>
-            <span className="user-role">
-              {washPro?.worker_type === "independent_contractor" ? "Contractor" : auth.profile?.role}
-            </span>
-          </div>
-          <button className="btn-refresh" onClick={reload} disabled={jobsLoading}
-            title="Refresh">
-            {jobsLoading ? "⟳" : "↻"}
-            <span className="btn-refresh-label">&nbsp;Refresh</span>
-          </button>
-          <button className="btn-signout" onClick={auth.logout} title="Sign Out">
-            ⏻
-            <span className="btn-signout-label">&nbsp;Sign Out</span>
-          </button>
-        </div>
-      </header>
-
-      {/* ── Body ───────────────────────────────────────────────── */}
-      <div className="map-workspace">
-        {/* Backdrop — closes filter panel on mobile when tapped */}
-        {sidebarOpen && (
-          <div className="filter-backdrop"
-            onClick={() => setSidebar(false)}
-            aria-hidden="true"
-          />
-        )}
-
-        {sidebarOpen && (
-          <FilterPanel
-            filters={filters}
-            onChange={setFilters}
-            jobCount={filtered.length}
-            claimableCount={claimableCount}
-            myJobsCount={myJobsCount}
-          />
-        )}
-
-        <div className="map-panel">
-          <div className="map-toolbar">
-            <span className="toolbar-title">
-              {jobsLoading
-                ? "Loading jobs…"
-                : `${claimableCount} available · ${myJobsCount} assigned`}
-            </span>
-            <div className="toolbar-right">
-              <div className="view-toggle">
-                <button type="button"
-                  className={view === "map" ? "active" : ""}
-                  onClick={() => setView("map")}>Map</button>
-                <button type="button"
-                  className={view === "day" ? "active" : ""}
-                  onClick={() => setView("day")}>My Day</button>
-                <button type="button"
-                  className={view === "earnings" ? "active" : ""}
-                  onClick={() => setView("earnings")}>Earnings</button>
-              </div>
-              {view === "map" && (
-              <select
-                value={filters.status}
-                onChange={e => setFilters(f => ({ ...f, status: e.target.value }))}
-                className="compact-filter">
-                <option value="all">All Statuses</option>
-                <option value="Pending">Pending (Claimable)</option>
-                {["Requested","Confirmed","En Route","In Progress","Quality Check","Completed","Cancelled"]
-                  .map(s => <option key={s} value={s}>{s}</option>)}
-              </select>
-              )}
-            </div>
-          </div>
-
-          {/* The hook computed this and nothing showed it, so a load failure
-              looked exactly like a quiet day. */}
-          {error && (
-            <div className="load-error-banner" role="alert">
-              {error}
-              <button type="button" onClick={reload}>Retry</button>
-            </div>
-          )}
-          {view === "map" && unmappable.length > 0 && (
-            <div className="unmappable-banner">
-              <strong>{unmappable.length} job{unmappable.length === 1 ? "" : "s"} can't
-              be put on the map</strong> — no coordinates saved for the address.
-              <ul>
-                {unmappable.map(j => (
-                  <li key={j.appointment_id}>
-                    {j.customer_name}
-                    {j.formatted_address ? ` — ${j.formatted_address}` : ""}
-                    {j.is_claimable ? " (new request)" : ""}
-                  </li>
-                ))}
-              </ul>
-            </div>
-          )}
-          {view === "map" ? (
-          <MapContainer center={mapCenter} zoom={12} className="job-map">
-            <TileLayer
-              url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
-              maxZoom={19}
-              attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>'
-            />
-            <MapFitter jobs={filtered} />
-            {filtered.filter(j => j.mappable).map(job => (
-              <JobMarker
-                key={job.appointment_id}
-                job={job}
-                onAdvance={handleAdvance}
-                onClaim={handleClaim}
-                isSample={isSample}
-              />
-            ))}
-            {routePoints.length > 1 && (
-              <Polyline
-                positions={routePoints}
-                color="#0284C7"
-                weight={3}
-                opacity={0.7}
-                dashArray="8 10"
-              />
-            )}
-          </MapContainer>
-          ) : view === "day" ? (
-            <DayPlan
-              session={auth.session}
-              onClaim={handleClaim}
-              canClaim={canClaim || isSample}
-            />
-          ) : (
-            <Earnings session={auth.session} />
-          )}
-
-          {view === "map" && <MetricsStrip jobs={jobs} lastUpdated={lastUpdated} />}
-        </div>
-      </div>
-
-      {toast && (
-        <div className={`toast toast-${toast.type}`}>{toast.msg}</div>
-      )}
-    </div>
-  );
+body {
+  font-family: "Inter", "Segoe UI", system-ui, sans-serif;
+  background: #080D1A;
+  color: var(--text);
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+  position: fixed;
+  top: 0; left: 0; right: 0; bottom: 0;
 }
 
-// ── Root App — handles auth gating ───────────────────────────────────────────
-export default function App() {
-  const auth = useAuth();
+button, input, select { font: inherit; }
+h1, h2, h3, p { margin: 0; }
 
-  // Restoring saved session
-  if (auth.loading) return <Splash message="Restoring session…" />;
+/* ── App shell ───────────────────────────────────────────────────────────── */
+.app-shell {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  width: 100%;
+  overflow: hidden;
+}
 
-  // Not logged in — show login screen
-  if (!auth.isAuthenticated) {
-    return (
-      <LoginScreen
-        onLogin={auth.login}
-        loading={auth.loading}
-        error={auth.error}
-      />
-    );
+/* ── Header — single tight row ───────────────────────────────────────────── */
+.pro-header {
+  display: flex;
+  align-items: center;
+  padding: 0 0.75rem;
+  height: 52px;
+  min-height: 52px;
+  background: linear-gradient(135deg, var(--brand-dark), var(--brand));
+  color: #fff;
+  box-shadow: 0 2px 12px rgba(11,53,90,0.5);
+  z-index: 200;
+  flex-shrink: 0;
+  gap: 0.5rem;
+  overflow: hidden;
+}
+
+.header-left {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.header-right {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  flex-shrink: 0;
+}
+
+.eyebrow { display: none; }
+
+h1 {
+  font-size: 0.95rem;
+  font-weight: 800;
+  color: #fff;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* All header buttons — identical 36×36 icon buttons */
+.sidebar-toggle,
+.btn-refresh,
+.btn-signout {
+  width: 34px;
+  height: 34px;
+  border-radius: 8px;
+  border: 1px solid rgba(255,255,255,0.22);
+  cursor: pointer;
+  font-size: 0.95rem;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  flex-shrink: 0;
+  line-height: 1;
+}
+
+.sidebar-toggle { background: rgba(255,255,255,0.15); color: #fff; }
+.btn-refresh     { background: rgba(255,255,255,0.12); color: #fff; }
+.btn-signout     { background: rgba(239,68,68,0.2); border-color: rgba(239,68,68,0.35); color: #FCA5A5; }
+
+.btn-refresh:disabled { opacity: 0.4; cursor: not-allowed; }
+
+/* Text labels hidden on mobile */
+.btn-refresh-label,
+.btn-signout-label { display: none; }
+
+/* Badges — compact */
+.available-badge,
+.sample-badge,
+.warn-badge {
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 0.62rem;
+  font-weight: 800;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.available-badge {
+  background: rgba(245,158,11,0.25);
+  color: #F59E0B;
+  border: 1px solid rgba(245,158,11,0.4);
+  animation: pulse-gold 2s ease-in-out infinite;
+}
+
+@keyframes pulse-gold {
+  0%, 100% { opacity: 1; }
+  50%       { opacity: 0.55; }
+}
+
+.sample-badge {
+  background: rgba(212,168,67,0.2);
+  color: var(--gold);
+  border: 1px solid rgba(212,168,67,0.35);
+}
+
+.warn-badge {
+  background: rgba(239,68,68,0.15);
+  color: #FCA5A5;
+  border: 1px solid rgba(239,68,68,0.3);
+}
+
+/* User avatar only on mobile */
+.user-chip { display: flex; align-items: center; }
+.user-name, .user-role { display: none; }
+
+.user-avatar {
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  background: linear-gradient(135deg, #0284C7, #D4A843);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 0.72rem;
+  font-weight: 800;
+  color: #fff;
+  flex-shrink: 0;
+  border: 2px solid rgba(255,255,255,0.3);
+}
+
+/* ── Map workspace fills everything below header ──────────────────────────── */
+.map-workspace {
+  flex: 1;
+  min-height: 0;
+  position: relative;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+/* ── Map panel — stacked: toolbar → map → metrics ────────────────────────── */
+.map-panel {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.map-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0.4rem 0.75rem;
+  background: var(--surface);
+  border-bottom: 1px solid var(--line);
+  flex-shrink: 0;
+  gap: 0.5rem;
+  z-index: 10;
+}
+
+.toolbar-title {
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.toolbar-right { display: flex; gap: 0.4rem; align-items: center; }
+
+.compact-filter {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 0.28rem 0.45rem;
+  font-size: 0.72rem;
+  background: #fff;
+  color: var(--text);
+  max-width: 130px;
+}
+
+/* ── Leaflet map fills all remaining flex space ───────────────────────────── */
+.job-map {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  z-index: 1;
+}
+
+.leaflet-container { height: 100% !important; width: 100% !important; }
+.leaflet-pane      { z-index: 400; }
+.leaflet-top,
+.leaflet-bottom    { z-index: 401; }
+.leaflet-control   { z-index: 401; }
+
+/* ── Metrics strip — single horizontal scrollable row, NO grid ───────────── */
+.metrics-strip {
+  display: flex;
+  flex-direction: row;
+  flex-wrap: nowrap;
+  background: var(--surface);
+  border-top: 1px solid var(--line);
+  flex-shrink: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: none;
+  height: 54px;
+}
+.metrics-strip::-webkit-scrollbar { display: none; }
+
+.metric-item {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  padding: 0 0.85rem;
+  border-left: 1px solid var(--line);
+  flex: 0 0 auto;
+  height: 100%;
+  white-space: nowrap;
+}
+.metric-item:first-child { border-left: none; }
+
+.metric-label {
+  font-size: 0.55rem;
+  font-weight: 800;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--muted);
+  line-height: 1;
+  margin-bottom: 2px;
+}
+
+.metric-value {
+  font-size: 1.15rem;
+  font-weight: 800;
+  line-height: 1;
+}
+
+/* ── Filter panel — slide-in drawer overlay ──────────────────────────────── */
+.filter-panel {
+  position: absolute;
+  top: 0;
+  left: 0;
+  bottom: 0;
+  width: min(82vw, 290px);
+  background: var(--surface);
+  border-right: 1px solid var(--line);
+  box-shadow: 4px 0 28px rgba(0,0,0,0.25);
+  display: flex;
+  flex-direction: column;
+  gap: 0.7rem;
+  padding: 0.9rem;
+  overflow-y: auto;
+  z-index: 150;
+  -webkit-overflow-scrolling: touch;
+}
+
+.filter-backdrop {
+  position: absolute;
+  inset: 0;
+  background: rgba(0,0,0,0.5);
+  z-index: 140;
+}
+
+.panel-heading {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.panel-heading h2 { font-size: 0.88rem; font-weight: 800; color: var(--brand-dark); }
+
+.job-count {
+  font-size: 0.65rem;
+  font-weight: 700;
+  color: var(--muted);
+  background: var(--bg);
+  padding: 2px 7px;
+  border-radius: 999px;
+}
+
+.filter-group { display: flex; flex-direction: column; gap: 0.22rem; }
+
+.filter-group label {
+  font-size: 0.65rem;
+  font-weight: 700;
+  color: var(--brand-dark);
+  text-transform: uppercase;
+  letter-spacing: 0.07em;
+}
+
+.filter-group input,
+.filter-group select {
+  width: 100%;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 0.55rem 0.65rem;
+  background: #fff;
+  color: var(--text);
+  font-size: 0.92rem;
+}
+
+.filter-group input:focus,
+.filter-group select:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px rgba(2,132,199,0.12);
+}
+
+.toggle-group {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  padding: 0.6rem;
+  background: var(--surface-soft);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+
+.check-row {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  font-size: 0.88rem;
+  font-weight: 600;
+  cursor: pointer;
+  user-select: none;
+  min-height: 36px;
+}
+
+.check-row input {
+  width: 18px; height: 18px;
+  cursor: pointer;
+  accent-color: var(--accent);
+  flex-shrink: 0;
+}
+
+.legend {
+  display: flex;
+  flex-direction: column;
+  gap: 0.05rem;
+  padding-top: 0.6rem;
+  border-top: 1px solid var(--line);
+}
+
+.legend h3 {
+  font-size: 0.62rem;
+  font-weight: 800;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.09em;
+  margin-bottom: 0.3rem;
+}
+
+.legend-row {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  font-size: 0.85rem;
+  font-weight: 600;
+  padding: 0.32rem 0.4rem;
+  border-radius: 7px;
+  border: none;
+  cursor: pointer;
+  text-align: left;
+  transition: background 0.12s;
+  width: 100%;
+  color: var(--text);
+  min-height: 36px;
+  background: transparent;
+}
+.legend-row:active { background: var(--bg); }
+
+.dot {
+  width: 11px; height: 11px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  border: 2px solid #fff;
+  box-shadow: 0 0 0 1px rgba(0,0,0,0.12);
+}
+
+/* ── Job popup ───────────────────────────────────────────────────────────── */
+.job-popup { min-width: 240px; font-size: 0.85rem; padding: 2px; }
+
+.popup-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.5rem;
+  margin-bottom: 0.45rem;
+}
+
+.popup-name { font-weight: 800; font-size: 0.92rem; color: var(--brand-dark); line-height: 1.2; }
+
+.popup-badge {
+  font-size: 0.6rem;
+  font-weight: 800;
+  padding: 3px 8px;
+  border-radius: 999px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.popup-claim-badge {
+  font-size: 0.65rem;
+  font-weight: 800;
+  color: #F59E0B;
+  text-transform: uppercase;
+  letter-spacing: 0.1em;
+  margin-bottom: 0.2rem;
+}
+
+.popup-srn { font-size: 0.68rem; color: var(--muted); font-family: monospace; }
+
+.popup-pipeline { display: flex; gap: 3px; margin-bottom: 0.6rem; }
+.pipeline-dot { flex: 1; height: 5px; border-radius: 3px; transition: background 0.2s; }
+
+.popup-dl { margin: 0 0 0.65rem; display: grid; gap: 0.28rem; }
+.popup-dl > div { display: grid; grid-template-columns: 5rem 1fr; gap: 0.4rem; line-height: 1.4; }
+.popup-dl dt { font-weight: 700; color: var(--muted); font-size: 0.76rem; }
+.popup-dl dd { margin: 0; font-size: 0.82rem; word-break: break-word; }
+
+.popup-actions { display: flex; flex-wrap: wrap; gap: 0.38rem; margin-top: 0.45rem; }
+
+.pop-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0.5rem 0.75rem;
+  border-radius: 8px;
+  font-size: 0.82rem;
+  font-weight: 700;
+  text-decoration: none;
+  border: none;
+  cursor: pointer;
+  min-height: 40px;
+}
+
+.nav-btn   { background: var(--brand); color: #fff; }
+.advance-btn { color: #fff; }
+.phone-btn { background: #10B981; color: #fff; }
+.email-btn { background: #8B5CF6; color: #fff; }
+
+.claim-btn {
+  width: 100%;
+  background: linear-gradient(135deg, #F59E0B, #D4A843);
+  color: #000;
+  font-weight: 800;
+  font-size: 0.92rem;
+  padding: 0.62rem;
+  border-radius: 8px;
+  border: none;
+  cursor: pointer;
+  min-height: 44px;
+  transition: filter 0.15s;
+}
+.claim-btn:hover:not(:disabled) { filter: brightness(1.08); }
+.claim-btn:disabled { opacity: 0.55; cursor: not-allowed; }
+
+.claim-error {
+  background: rgba(239,68,68,0.12);
+  border: 1px solid rgba(239,68,68,0.3);
+  border-radius: 7px;
+  padding: 0.45rem 0.65rem;
+  font-size: 0.78rem;
+  color: #FCA5A5;
+  margin-bottom: 0.45rem;
+  line-height: 1.4;
+}
+
+.sample-note { margin-top: 0.4rem; font-size: 0.68rem; color: var(--muted); font-style: italic; }
+
+/* ── Toast — centred at bottom ───────────────────────────────────────────── */
+.toast {
+  position: fixed;
+  bottom: 1.25rem;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 0.65rem 1.1rem;
+  border-radius: 10px;
+  font-size: 0.85rem;
+  font-weight: 700;
+  z-index: 9999;
+  box-shadow: 0 8px 24px rgba(0,0,0,0.25);
+  animation: slideUp 0.2s ease;
+  /* Was nowrap, which clipped any message longer than the screen. The payment
+     warning below needs two lines on a phone. Short toasts still sit on one.
+     width:max-content is load-bearing — with only `left:50%` to size against,
+     the box shrink-wraps to the half-width right of centre and wraps into a
+     narrow column. max-content asks for the single-line width first, and
+     max-width then wraps it at the screen edge. */
+  white-space: normal;
+  width: max-content;
+  max-width: 88vw;
+  text-align: center;
+  line-height: 1.35;
+}
+
+.toast-success { background: #10B981; color: #fff; }
+.toast-error   { background: #EF4444; color: #fff; }
+/* Amber, not red: the job was saved correctly and the sweep will collect the
+   payment. This is something to know, not something gone wrong. */
+.toast-warn    { background: #D4A843; color: #1A1A1A; }
+
+@keyframes slideUp {
+  from { transform: translateX(-50%) translateY(10px); opacity: 0; }
+  to   { transform: translateX(-50%) translateY(0);    opacity: 1; }
+}
+
+/* ── Login ───────────────────────────────────────────────────────────────── */
+.login-shell {
+  height: 100%;
+  background: linear-gradient(135deg, #080D1A 0%, #0F1623 50%, #0B355A 100%);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1rem;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+}
+
+.login-card {
+  background: #0F1623;
+  border: 1px solid #1C2A3E;
+  border-top: 3px solid #D4A843;
+  border-radius: 14px;
+  padding: 2rem 1.5rem;
+  width: 100%;
+  max-width: 420px;
+  box-shadow: 0 24px 60px rgba(0,0,0,0.5);
+}
+
+.login-logo {
+  display: flex;
+  align-items: baseline;
+  justify-content: center;
+  gap: 0.4rem;
+  margin-bottom: 0.5rem;
+}
+
+.logo-jecs { font-size: 2.2rem; font-weight: 800; color: #D4A843; letter-spacing: 0.04em; }
+.logo-sub  { font-size: 1rem; font-weight: 600; color: #7A90B0; }
+
+.login-title { text-align: center; font-size: 1.1rem; font-weight: 700; color: #EFF6FF; margin-bottom: 0.3rem; }
+.login-desc  { text-align: center; font-size: 0.82rem; color: #7A90B0; margin-bottom: 1.5rem; line-height: 1.5; }
+
+.login-form { display: flex; flex-direction: column; gap: 1rem; }
+
+.login-field { display: flex; flex-direction: column; gap: 0.32rem; }
+
+.login-field label {
+  font-size: 0.7rem;
+  font-weight: 700;
+  color: #7A90B0;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+}
+
+.login-field input {
+  background: #151E2E;
+  border: 1px solid #1C2A3E;
+  border-radius: 8px;
+  padding: 0.82rem 0.9rem;
+  color: #EFF6FF;
+  font-size: 1rem;
+  width: 100%;
+  transition: border-color 0.15s, box-shadow 0.15s;
+}
+
+.login-field input:focus {
+  outline: none;
+  border-color: #0284C7;
+  box-shadow: 0 0 0 3px rgba(2,132,199,0.18);
+}
+
+.login-field input:disabled { opacity: 0.5; }
+
+.pass-wrap { position: relative; }
+.pass-wrap input { padding-right: 3rem; }
+
+.pass-toggle {
+  position: absolute;
+  right: 0.65rem;
+  top: 50%;
+  transform: translateY(-50%);
+  background: none;
+  border: none;
+  cursor: pointer;
+  font-size: 1.1rem;
+  padding: 0.5rem;
+  min-height: 44px;
+  display: flex;
+  align-items: center;
+  opacity: 0.6;
+}
+.pass-toggle:hover { opacity: 1; }
+
+.login-error {
+  background: rgba(239,68,68,0.12);
+  border: 1px solid rgba(239,68,68,0.3);
+  border-radius: 8px;
+  padding: 0.65rem 0.85rem;
+  font-size: 0.82rem;
+  color: #FCA5A5;
+  white-space: pre-line;
+  line-height: 1.5;
+}
+
+.login-btn {
+  background: linear-gradient(135deg, #0284C7, #0F4C81);
+  color: #fff;
+  border: none;
+  border-radius: 8px;
+  padding: 0.88rem;
+  font-size: 1rem;
+  font-weight: 700;
+  cursor: pointer;
+  min-height: 48px;
+  margin-top: 0.25rem;
+  transition: filter 0.15s;
+}
+.login-btn:hover:not(:disabled) { filter: brightness(1.1); }
+.login-btn:disabled { opacity: 0.55; cursor: not-allowed; }
+
+.login-footer { text-align: center; font-size: 0.68rem; color: #3A4A60; margin-top: 1.25rem; line-height: 1.6; }
+
+/* ── Splash ───────────────────────────────────────────────────────────────── */
+.splash {
+  height: 100%;
+  background: #080D1A;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 1rem;
+}
+
+.splash-logo { display: flex; align-items: baseline; gap: 0.4rem; }
+.splash-loading { font-size: 0.85rem; color: #7A90B0; animation: fadePulse 1.5s ease-in-out infinite; }
+
+@keyframes fadePulse {
+  0%, 100% { opacity: 0.35; }
+  50%       { opacity: 1; }
+}
+
+/* ── Desktop (≥ 900px) ───────────────────────────────────────────────────── */
+@media (min-width: 900px) {
+  body { position: static; overflow: auto; }
+  html, body, #root { height: 100%; }
+
+  .app-shell { display: grid; grid-template-rows: auto 1fr; height: 100vh; overflow: hidden; }
+
+  .eyebrow {
+    display: block;
+    font-size: 0.65rem;
+    font-weight: 800;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    color: rgba(169,217,255,0.85);
+    margin-bottom: 0.1rem;
   }
 
-  // Authenticated — show map
-  return <MapView auth={auth} />;
+  h1 { font-size: 1.35rem; }
+
+  .pro-header { height: auto; padding: 0.9rem clamp(0.75rem, 2.5vw, 1.75rem); }
+
+  .sidebar-toggle,
+  .btn-refresh,
+  .btn-signout {
+    width: auto; height: auto;
+    border-radius: 999px;
+    padding: 0.38rem 0.9rem;
+    font-size: 0.8rem;
+  }
+
+  .btn-refresh-label,
+  .btn-signout-label { display: inline; }
+
+  .user-chip {
+    gap: 0.5rem;
+    background: rgba(255,255,255,0.1);
+    border: 1px solid rgba(255,255,255,0.18);
+    border-radius: 999px;
+    padding: 0.25rem 0.7rem 0.25rem 0.3rem;
+  }
+
+  .user-name {
+    display: block;
+    font-size: 0.78rem;
+    font-weight: 600;
+    color: #fff;
+    max-width: 120px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .user-role {
+    display: block;
+    font-size: 0.62rem;
+    font-weight: 700;
+    color: rgba(169,217,255,0.75);
+    text-transform: uppercase;
+    letter-spacing: 0.07em;
+  }
+
+  .map-workspace {
+    display: grid;
+    grid-template-columns: 280px 1fr;
+    flex-direction: unset;
+    overflow: hidden;
+    height: 100%;
+  }
+
+  .filter-panel {
+    position: static;
+    width: auto;
+    box-shadow: none;
+    border-right: 1px solid var(--line);
+    z-index: 10;
+    height: 100%;
+  }
+
+  .filter-backdrop { display: none !important; }
+
+  .map-panel {
+    display: grid;
+    grid-template-rows: auto 1fr auto;
+    flex-direction: unset;
+    height: 100%;
+  }
+
+  .job-map { flex: unset; height: 100%; }
+
+  .metrics-strip {
+    height: auto;
+    overflow-x: visible;
+  }
+
+  .metric-item {
+    flex: 1;
+    padding: 0.55rem 0.85rem;
+    white-space: normal;
+  }
+
+  .metric-label { font-size: 0.65rem; }
+  .metric-value { font-size: 1.45rem; }
+
+  .compact-filter { max-width: none; }
+  .legend-row:hover { background: var(--bg); }
 }
+
+/* ── Day plan ───────────────────────────────────────────────────────────────
+   Append to src/index.css. Uses the existing colour tokens.            */
+
+.day-plan {
+  flex: 1;
+  overflow-y: auto;
+  background: var(--bg);
+  padding: 0.75rem;
+}
+
+/* Date bar */
+.day-bar {
+  display: flex; align-items: center; gap: 0.4rem;
+  background: var(--surface); border: 1px solid var(--line);
+  border-radius: 10px; padding: 0.4rem 0.5rem; margin-bottom: 0.6rem;
+}
+.day-bar-center { flex: 1; display: flex; flex-direction: column; align-items: center; gap: 0.1rem; }
+.day-label { font-size: 0.9rem; color: var(--text); }
+.day-input {
+  border: none; background: transparent; color: var(--muted);
+  font-size: 0.7rem; font-family: inherit; padding: 0; cursor: pointer;
+}
+.day-nav {
+  border: 1px solid var(--line); background: var(--surface-soft);
+  color: var(--brand); border-radius: 8px; width: 30px; height: 30px;
+  font-size: 1.1rem; line-height: 1; cursor: pointer;
+}
+.day-nav:hover { background: var(--line); }
+.day-today {
+  border: 1px solid var(--line); background: var(--surface-soft);
+  color: var(--brand); border-radius: 8px; padding: 0.3rem 0.55rem;
+  font-size: 0.7rem; font-weight: 600; cursor: pointer; font-family: inherit;
+}
+.day-today:disabled { opacity: 0.45; cursor: not-allowed; }
+
+/* Summary */
+.day-summary {
+  display: grid; grid-template-columns: repeat(4, 1fr); gap: 0.4rem;
+  margin-bottom: 0.7rem;
+}
+.day-summary > div {
+  background: var(--surface); border: 1px solid var(--line);
+  border-radius: 10px; padding: 0.45rem 0.5rem;
+  display: flex; flex-direction: column; gap: 0.1rem;
+}
+.day-summary span   { font-size: 0.62rem; text-transform: uppercase;
+                      letter-spacing: 0.04em; color: var(--muted); }
+.day-summary strong { font-size: 0.95rem; color: var(--text); }
+.day-summary .day-open         { border-color: var(--gold); background: #FFFBF0; }
+.day-summary .day-open strong  { color: #9A7415; }
+
+/* ── Route handoff ────────────────────────────────────────────────────────── */
+/* Hands the remaining stops to the phone's navigation app in the day's own
+   order. Full width and brand-filled: on a phone this is the one control a
+   Wash Pro reaches for before pulling off. */
+
+.day-route {
+  display: flex; flex-direction: column; gap: 0.3rem;
+  margin-bottom: 0.7rem;
+}
+
+.day-route-btn {
+  display: block; text-align: center; text-decoration: none;
+  background: linear-gradient(135deg, var(--brand-dark), var(--brand));
+  color: #fff; border-radius: 10px;
+  padding: 0.62rem 0.7rem;
+  font-size: 0.86rem; font-weight: 800; letter-spacing: 0.01em;
+  /* Past the 44px tap target — this gets pressed with wet hands. */
+  min-height: 44px; line-height: 1.6;
+  transition: filter 0.12s ease;
+}
+.day-route-btn:hover         { filter: brightness(1.08); }
+.day-route-btn:active        { filter: brightness(0.94); }
+.day-route-btn:focus-visible { outline: 2px solid var(--gold); outline-offset: 2px; }
+
+/* Only rendered when Google cannot carry the whole day in one link. */
+.day-route-note {
+  font-size: 0.68rem; line-height: 1.4; color: var(--muted);
+  text-align: center; padding: 0 0.3rem;
+}
+
+.day-warning {
+  background: #FFF8E6; border: 1px solid var(--gold); color: #7A5B10;
+  border-radius: 10px; padding: 0.55rem 0.7rem; font-size: 0.76rem;
+  line-height: 1.45; margin: 0 0 0.7rem;
+}
+.day-empty { color: var(--muted); font-size: 0.8rem; text-align: center; padding: 1.5rem 0.5rem; }
+
+/* Timeline */
+.day-timeline { list-style: none; margin: 0; padding: 0; }
+.day-row {
+  display: flex; gap: 0.6rem; background: var(--surface);
+  border: 1px solid var(--line); border-radius: 10px;
+  padding: 0.55rem 0.65rem; margin-bottom: 0.45rem;
+}
+.day-row-start { background: var(--surface-soft); }
+.day-row-job   { border-left: 3px solid var(--accent); }
+.day-row-flag  { border-left-color: #EF4444; }
+.day-row-gap   { border-left: 3px solid var(--gold); background: #FFFDF7; }
+
+.day-time {
+  flex-shrink: 0; width: 62px; font-size: 0.74rem; font-weight: 700;
+  color: var(--brand); display: flex; flex-direction: column; gap: 0.1rem;
+}
+.day-time-end { font-weight: 500; color: var(--muted); font-size: 0.66rem; }
+
+.day-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 0.2rem; }
+.day-body > strong { font-size: 0.84rem; color: var(--text); }
+.day-sub  { font-size: 0.7rem; color: var(--muted); line-height: 1.35; }
+.day-note { font-size: 0.7rem; color: #B02A2A; margin: 0.15rem 0 0; }
+.day-phone { font-size: 0.72rem; color: var(--accent); font-weight: 600; text-decoration: none; }
+
+.day-job-head { display: flex; align-items: center; gap: 0.4rem; flex-wrap: wrap; }
+.day-status {
+  font-size: 0.6rem; text-transform: uppercase; letter-spacing: 0.04em;
+  background: var(--surface-soft); border: 1px solid var(--line);
+  border-radius: 999px; padding: 0.1rem 0.4rem; color: var(--muted);
+}
+.day-job-meta {
+  display: flex; gap: 0.5rem; flex-wrap: wrap;
+  font-size: 0.66rem; color: var(--muted);
+}
+
+/* Suggestions inside a gap */
+.day-suggestions { margin-top: 0.4rem; display: flex; flex-direction: column; gap: 0.35rem; }
+.day-suggest-head {
+  font-size: 0.62rem; text-transform: uppercase; letter-spacing: 0.04em;
+  color: #9A7415; font-weight: 700; margin: 0;
+}
+.day-suggestion {
+  display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap;
+  background: var(--surface); border: 1px solid var(--line);
+  border-radius: 8px; padding: 0.45rem 0.55rem;
+}
+.day-suggestion-tight { opacity: 0.6; }
+.day-suggest-main { flex: 1; min-width: 120px; display: flex; flex-direction: column; gap: 0.1rem; }
+.day-suggest-main strong { font-size: 0.78rem; color: var(--text); }
+.day-suggest-meta { display: flex; flex-direction: column; gap: 0.1rem; font-size: 0.66rem; color: var(--muted); }
+.day-detour-ok  { color: #10B981; font-weight: 700; }
+.day-detour-bad { color: #B02A2A; font-weight: 700; }
+.day-claim {
+  background: var(--gold); color: #3A2B05; border: none; border-radius: 8px;
+  padding: 0.35rem 0.7rem; font-size: 0.72rem; font-weight: 700;
+  cursor: pointer; font-family: inherit;
+}
+.day-claim:disabled { opacity: 0.45; cursor: not-allowed; }
+.day-nofit { font-size: 0.66rem; color: var(--muted); font-style: italic; }
+
+@media (max-width: 640px) {
+  .day-summary { grid-template-columns: repeat(2, 1fr); }
+}
+
+/* View toggle in the toolbar */
+.view-toggle {
+  display: inline-flex; border: 1px solid var(--line);
+  border-radius: 8px; overflow: hidden; background: var(--surface-soft);
+}
+.view-toggle button {
+  border: none; background: transparent; color: var(--muted);
+  font-family: inherit; font-size: 0.7rem; font-weight: 600;
+  padding: 0.3rem 0.6rem; cursor: pointer;
+}
+.view-toggle button.active { background: var(--brand); color: #fff; }
+
+/* ── Earnings ─────────────────────────────────────────────────────────────── */
+
+.earn {
+  flex: 1;
+  overflow-y: auto;
+  background: var(--bg);
+  padding: 0.75rem;
+  -webkit-overflow-scrolling: touch;
+}
+
+/* Day / Week / Month / Year */
+.earn-grains {
+  display: flex; gap: 0.25rem;
+  background: var(--surface); border: 1px solid var(--line);
+  border-radius: 10px; padding: 0.25rem; margin-bottom: 0.7rem;
+}
+.earn-grains button {
+  flex: 1; border: none; background: transparent; cursor: pointer;
+  border-radius: 7px; padding: 0.5rem 0.25rem;
+  font-size: 0.82rem; font-weight: 600; color: var(--muted);
+  transition: background 0.12s, color 0.12s;
+}
+.earn-grains button.active { background: var(--brand); color: #fff; }
+.earn-grains button:not(.active):hover { background: var(--surface-soft); color: var(--text); }
+
+/* Headline figure */
+.earn-hero {
+  background: linear-gradient(140deg, var(--brand) 0%, var(--brand-dark) 100%);
+  border-radius: 14px; padding: 1.15rem 1rem 1.05rem;
+  color: #fff; text-align: center; margin-bottom: 0.7rem;
+}
+.earn-hero-label {
+  font-size: 0.7rem; font-weight: 700; letter-spacing: 0.09em;
+  text-transform: uppercase; opacity: 0.72;
+}
+.earn-hero-amount {
+  margin-top: 0.3rem; line-height: 1;
+  font-variant-numeric: tabular-nums; letter-spacing: -0.02em;
+}
+.earn-hero-sign  { font-size: 1.35rem; font-weight: 600; opacity: 0.85; vertical-align: 0.55rem; }
+.earn-hero-whole { font-size: 2.9rem;  font-weight: 700; }
+.earn-hero-frac  { font-size: 1.35rem; font-weight: 600; opacity: 0.85; vertical-align: 0.55rem; }
+.earn-hero-sub   { margin-top: 0.4rem; font-size: 0.8rem; opacity: 0.82; }
+
+/* Payable / clearing / paid */
+.earn-balance {
+  background: var(--surface); border: 1px solid var(--line);
+  border-radius: 12px; padding: 0.7rem 0.75rem; margin-bottom: 0.7rem;
+}
+.earn-balance-row { display: flex; gap: 0.5rem; }
+.earn-balance-row > div { flex: 1; min-width: 0; }
+.earn-balance-label {
+  font-size: 0.64rem; font-weight: 700; letter-spacing: 0.07em;
+  text-transform: uppercase; color: var(--muted);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.earn-balance-value {
+  margin-top: 0.15rem; font-size: 1.02rem; font-weight: 700;
+  color: var(--brand); font-variant-numeric: tabular-nums;
+}
+.earn-balance-value.muted { color: var(--text); opacity: 0.6; font-weight: 600; }
+.earn-balance-note {
+  margin-top: 0.55rem; padding-top: 0.5rem; border-top: 1px solid var(--line);
+  font-size: 0.73rem; color: var(--muted); line-height: 1.45;
+}
+
+/* ── Cash out ─────────────────────────────────────────────────────────────── */
+
+.earn-cashout {
+  display: block; width: 100%; margin-top: 0.7rem;
+  background: linear-gradient(135deg, var(--brand-dark), var(--brand));
+  color: #fff; border: none; border-radius: 10px;
+  padding: 0.7rem; min-height: 46px;
+  font-family: inherit; font-size: 0.9rem; font-weight: 800;
+  cursor: pointer; transition: filter 0.12s ease;
+}
+.earn-cashout:hover:not(:disabled)  { filter: brightness(1.08); }
+.earn-cashout:active:not(:disabled) { filter: brightness(0.94); }
+.earn-cashout:focus-visible { outline: 2px solid var(--gold); outline-offset: 2px; }
+
+/* Flat grey rather than a dimmed version of the live button: a disabled
+   control that still looks pressable gets pressed anyway. */
+.earn-cashout:disabled {
+  background: var(--surface-soft); color: var(--muted);
+  border: 1px solid var(--line); cursor: not-allowed;
+}
+
+.earn-cashout-result {
+  margin-top: 0.55rem; padding: 0.5rem 0.6rem;
+  border-radius: 8px; font-size: 0.76rem; line-height: 1.45;
+}
+/* Green for money on its way, amber for a refusal — not red. Being told you
+   have already cashed out twice today is information, not a failure. */
+.earn-cashout-result.ok  { background: #ECFDF5; border: 1px solid #A7F3D0; color: #065F46; }
+.earn-cashout-result.bad { background: #FFF8E6; border: 1px solid var(--gold); color: #7A5B10; }
+
+/* The run of periods */
+.earn-card {
+  background: var(--surface); border: 1px solid var(--line);
+  border-radius: 12px; overflow: hidden; margin-bottom: 0.7rem;
+}
+.earn-card-head {
+  display: flex; justify-content: space-between; align-items: baseline; gap: 0.5rem;
+  padding: 0.65rem 0.75rem; border-bottom: 1px solid var(--line);
+  font-size: 0.78rem; font-weight: 700; color: var(--text);
+}
+.earn-card-note { font-weight: 500; color: var(--muted); font-size: 0.72rem; }
+.earn-empty { padding: 1.4rem 0.9rem; text-align: center; color: var(--muted); font-size: 0.8rem; line-height: 1.5; }
+
+/* Bars */
+.earn-chart {
+  display: flex; align-items: flex-end; gap: 2px;
+  height: 78px; padding: 0.75rem 0.75rem 0.5rem;
+}
+.earn-bar-slot { flex: 1; height: 100%; display: flex; align-items: flex-end; min-width: 0; }
+.earn-bar {
+  width: 100%; min-height: 2px; border-radius: 3px 3px 1px 1px;
+  background: var(--accent);
+}
+.earn-bar.empty { background: var(--line); min-height: 2px; }
+
+/* List */
+.earn-list { list-style: none; margin: 0; padding: 0; }
+.earn-list li {
+  display: flex; justify-content: space-between; align-items: center; gap: 0.6rem;
+  padding: 0.6rem 0.75rem; border-top: 1px solid var(--line);
+}
+.earn-list li.quiet { opacity: 0.5; }
+.earn-list-main  { min-width: 0; }
+.earn-list-label { display: block; font-size: 0.84rem; font-weight: 600; color: var(--text); }
+.earn-list-sub   { display: block; font-size: 0.7rem; color: var(--muted); margin-top: 0.1rem; }
+.earn-list-amounts { text-align: right; flex-shrink: 0; }
+.earn-list-amount  {
+  display: block; font-size: 0.92rem; font-weight: 700;
+  color: var(--text); font-variant-numeric: tabular-nums;
+}
+.earn-list-pending { display: block; font-size: 0.66rem; color: var(--gold); margin-top: 0.08rem; }
+
+.earn-lifetime {
+  text-align: center; font-size: 0.73rem; color: var(--muted);
+  padding: 0.2rem 0.5rem 0.9rem;
+}
+
+/* Error */
+.earn-error {
+  display: flex; flex-direction: column; gap: 0.3rem; align-items: flex-start;
+  background: #FEF2F2; border: 1px solid #FCA5A5; border-radius: 10px;
+  padding: 0.7rem 0.8rem; margin-bottom: 0.7rem; font-size: 0.78rem; color: #7F1D1D;
+}
+.earn-error button {
+  margin-top: 0.25rem; border: 1px solid #FCA5A5; background: #fff;
+  color: #991B1B; border-radius: 7px; padding: 0.35rem 0.7rem;
+  font-size: 0.75rem; font-weight: 600; cursor: pointer;
+}
+
+/* Roomier once there is width to spare */
+@media (min-width: 720px) {
+  .earn { padding: 1rem 1.25rem; }
+  .earn-hero { padding: 1.5rem 1rem 1.4rem; }
+  .earn-hero-whole { font-size: 3.4rem; }
+  .earn-chart { height: 110px; gap: 3px; }
+}
+/* ── Jobs the map cannot show ───────────────────────────────────────────────
+   Amber, not red: the work is real and actionable, the address just never
+   got geocoded. The Pro can still drive to it. */
+.unmappable-banner {
+  margin: 0 0 0.6rem; padding: 0.65rem 0.8rem;
+  background: #FFF8E6; border: 1px solid #F2D694;
+  border-left: 3px solid #D79A00; border-radius: 9px;
+  font-size: 0.8rem; line-height: 1.5; color: #4A3A10;
+}
+.unmappable-banner strong { font-weight: 800; }
+.unmappable-banner ul { margin: 0.35rem 0 0; padding-left: 1.1rem; }
+.unmappable-banner li { margin-top: 0.15rem; }
+
+/* ── Jobs failed to load ────────────────────────────────────────────────────
+   Red, because unlike the unmappable banner this means the screen is not
+   showing the Pro's real work and they should not trust it. */
+.load-error-banner {
+  display: flex; align-items: center; gap: 0.6rem; flex-wrap: wrap;
+  margin: 0 0 0.6rem; padding: 0.65rem 0.8rem;
+  background: #FDECEC; border: 1px solid #F0B6B6;
+  border-left: 3px solid #C0392B; border-radius: 9px;
+  font-size: 0.8rem; line-height: 1.5; color: #5A1E18;
+}
+.load-error-banner button {
+  margin-left: auto; padding: 0.35rem 0.8rem; min-height: 34px;
+  background: #fff; color: #C0392B;
+  border: 1px solid #C0392B; border-radius: 7px;
+  font-family: inherit; font-size: 0.78rem; font-weight: 800; cursor: pointer;
+}
+.load-error-banner button:hover { background: #FFF5F5; }
