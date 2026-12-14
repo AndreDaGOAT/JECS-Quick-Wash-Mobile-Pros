@@ -1,9 +1,10 @@
-
 import { STATUS_COLORS } from "../lib/supabase";
+import { nashvilleToday, scheduledDay } from "../lib/dates";
 
 export default function MetricsStrip({ jobs, lastUpdated }) {
-  const today = new Date().toISOString().slice(0, 10);
-  const todayJobs   = jobs.filter(j => (j.scheduled_start || "").startsWith(today));
+  // Nashville's date, not UTC's — UTC rolls to tomorrow at 6 PM Central.
+  const today = nashvilleToday();
+  const todayJobs   = jobs.filter(j => scheduledDay(j.scheduled_start) === today);
   const remaining   = todayJobs.filter(j => !["Completed","Cancelled","Rescheduled"].includes(j.appointment_status));
   const completed   = todayJobs.filter(j => j.appointment_status === "Completed");
   const inProgress  = todayJobs.filter(j => j.appointment_status === "In Progress");
